@@ -1,0 +1,20 @@
+# Entorno virtual y archivos generados por Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# macOS / editores
+.DS_Store
+.idea/
+.vscode/
+
+# Excel abierto (archivo temporal de bloqueo)
+~$*.xlsx
+~$*.docx
+
+# Respaldos locales
+IN/App/Datos Excel (viejo).json
+
+# Exportaciones CSV de prueba
+*.csv

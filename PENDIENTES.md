@@ -1,0 +1,57 @@
+# Pendientes — Simulador Clínica Salud Integral (Grupo 7)
+
+Marca con `[x]` lo que se vaya cerrando.
+
+## Fase A — Base y validación ✅
+- [x] 1. Entorno virtual (`IN/App/.venv`) + `requirements.txt` + prueba de ttkbootstrap con Tk 9
+- [x] 2. Ruta relativa en `validacion.py` y mensaje de error con el nombre correcto
+- [x] 3. Regenerar `Datos Excel.json` desde `SimulacionYASAI2.0.xlsx` (38 pacientes)
+- [x] 4. `validar_todo()`: Prueba 1 = 100 %, Prueba 2 = 12 de 12 comparables
+- [x] 5. `sin_iniciar_al_cierre` en `CLAVES_RESUMEN` y en la comparación con YASAI
+- [x] 6. Docstring de la app y bug de `necesita_datos` en `_correr`
+
+## Fase B — App con CustomTkinter (estilo macOS)
+> Se cambió de ttkbootstrap a CustomTkinter: el diseño cuadrado se veía tosco.
+- [x] 7. Esqueleto: barra lateral, barra superior (chips + médicos/ventanillas − +),
+      modal "Parámetros…", páginas Inicio y Una jornada (tarjetas + tabla), pie con progreso
+- [x] 8. Ejecución en hilo + barra de progreso (que no se congele)
+
+## Fase C — Simulación en vivo (adelantada: es la pantalla principal) ✅
+- [x] 17. Plano de la clínica en Canvas (`vivo.py`) con paneles de vidrio esmerilado (Pillow)
+- [x] 18. Reproducir la jornada SimPy con play / pausa / reiniciar / velocidad x1–x30
+- [x] 19. Panel en vivo (reloj, colas, atendidos, pendientes, espera, utilización, cola máx.)
+      + médicos/ventanillas − + y "Otra jornada" (semilla + 1). Al final coincide con calcular_indicadores()
+- [x] 19b. Vista isométrica 2.5D: piso, paredes, mostrador, sillas, consultorios; personas que
+      caminan y se sientan (color de ropa = estado); pantalla completa (sin barra lateral ni superior)
+- [ ] 19c. Revisar con el usuario: aspecto de las personas, velocidad, tamaños
+
+## Fase B (continuación) — Dashboard y análisis
+- [ ] 9. Dashboard · Gráfico 1: evolución de las colas en el tiempo
+- [ ] 10. Dashboard · Gráfico 2: espera por etapa (admisión vs consulta)
+- [ ] 11. Dashboard · Gráfico 3: utilización de recursos
+- [ ] 12. Monte Carlo · Gráfico 4: histograma (línea del umbral, P5/P95) + tabla de estadísticas
+- [ ] 13. Escenarios · Gráfico 5: comparación de los 3 escenarios + tabla
+- [ ] 15. Botón Exportar CSV (réplicas, resumen, escenarios)
+- [ ] 16. Sección "Validación" (Prueba 1 y 2 en tablas)
+
+## Fase D — Entrega
+- [ ] 20. Prueba en Thonny y en otra PC (sin rutas absolutas)
+- [ ] 21. (Opcional) `.exe` con PyInstaller (generarlo en Windows)
+- [ ] 22. (Opcional) Escenario "consulta más corta" en el Excel
+- [ ] 23. Informe técnico: comparación Excel/Python, Monte Carlo, recomendación
+- [ ] 24. Capturas y guion para la exposición de 20 min
+
+---
+
+## Checklist de prueba de la app (repetir al terminar la Fase B)
+
+1. [ ] **Una jornada**: cambiar Médicos a 3 y comparar los indicadores con 2 médicos.
+2. [ ] **Monte Carlo**: correr con 1000 y con 5000 jornadas. ¿La ventana se congela?
+3. [ ] **Escenarios**: ¿la comparación se entiende de un vistazo?
+4. [ ] **Validar vs Excel**: Prueba 1 = 100 % y Prueba 2 comparable.
+5. [ ] **Aspecto general**: ¿alguien que no conoce el proyecto entiende qué hacer?
+      (El profe advierte: no debe ser un programa que solo muestre texto.)
+
+### Observaciones de la primera prueba (versión simple, 2026-12-06)
+- No se entiende qué hacer: todo es texto plano en una caja, sin guía ni gráficos.
+- Los botones están lejos de los resultados; no queda claro qué parámetros usa cada uno.

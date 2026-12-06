@@ -1,0 +1,7 @@
+# Dependencias del Simulador Clínica Salud Integral (Grupo 7)
+# Instalar con:  pip install -r requirements.txt
+# En Thonny: Herramientas -> Gestionar paquetes -> instalar cada una.
+simpy>=4.1
+matplotlib>=3.8
+customtkinter>=5.2   # interfaz estilo macOS sobre Tkinter
+openpyxl>=3.1      # solo para extraer los datos del Excel (validacion.py)
