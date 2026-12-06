@@ -26,9 +26,9 @@ Marca con `[x]` lo que se vaya cerrando.
 - [ ] 19c. Revisar con el usuario: aspecto de las personas, velocidad, tamaños
 
 ## Fase B (continuación) — Dashboard y análisis
-- [ ] 9. Dashboard · Gráfico 1: evolución de las colas en el tiempo
-- [ ] 10. Dashboard · Gráfico 2: espera por etapa (admisión vs consulta)
-- [ ] 11. Dashboard · Gráfico 3: utilización de recursos
+- [x] 9. Dashboard · Gráfico 1: evolución de las colas en el tiempo
+- [x] 10. Dashboard · Gráfico 2: espera por etapa (admisión vs consulta)
+- [x] 11. Dashboard · Gráfico 3: utilización de recursos
 - [ ] 12. Monte Carlo · Gráfico 4: histograma (línea del umbral, P5/P95) + tabla de estadísticas
 - [ ] 13. Escenarios · Gráfico 5: comparación de los 3 escenarios + tabla
 - [ ] 15. Botón Exportar CSV (réplicas, resumen, escenarios)

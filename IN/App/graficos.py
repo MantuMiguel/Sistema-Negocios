@@ -1,0 +1,175 @@
+"""Gráficos del simulador (matplotlib), sin nada de interfaz.
+
+Cada función recibe una Figure ya creada y la vuelve a dibujar desde cero.
+Así la app solo tiene que llamar a `canvas.draw_idle()` después.
+(Parecido a un "renderer" en Java: recibe datos y pinta, no sabe de botones.)
+"""
+
+import matplotlib
+from matplotlib.figure import Figure
+from matplotlib.ticker import MaxNLocator, PercentFormatter
+
+from estilo import C
+from vivo import asignar_servidores
+
+FUENTE = 9
+
+
+def preparar_estilo():
+    """Estilo suave tipo macOS para todos los gráficos (se llama una vez)."""
+    matplotlib.rcParams.update({
+        "font.size": FUENTE,
+        "axes.edgecolor": C["borde"],
+        "axes.labelcolor": C["texto2"],
+        "axes.titlecolor": C["texto"],
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+        "axes.grid": True,
+        "axes.axisbelow": True,
+        "grid.color": "#EEEEF2",
+        "grid.linewidth": 0.8,
+        "xtick.color": C["texto2"],
+        "ytick.color": C["texto2"],
+        "xtick.major.size": 0,
+        "ytick.major.size": 0,
+        "legend.frameon": False,
+        "legend.fontsize": FUENTE - 1,
+    })
+
+
+def nueva_figura():
+    return Figure(figsize=(4, 2.6), dpi=100, facecolor=C["tarjeta"], layout="constrained")
+
+
+def _ejes(fig):
+    fig.clear()
+    ax = fig.add_subplot(111)
+    ax.set_facecolor(C["tarjeta"])
+    return ax
+
+
+# --------------------------------------------------------------------------- #
+#  Gráfico 1: evolución de las colas en el tiempo
+# --------------------------------------------------------------------------- #
+def dibujar_colas(fig, resultado):
+    ax = _ejes(fig)
+    serie = resultado.serie_colas
+    if not serie:
+        return
+    # Varios eventos pueden ocurrir en el mismo minuto (llega y entra al instante):
+    # se queda solo el último estado de cada minuto para no dibujar picos de duración 0.
+    ultimo = {}
+    for fila in serie:
+        ultimo[fila[0]] = (fila[3], fila[4])
+    t = [0.0] + list(ultimo)
+    adm = [0] + [v[0] for v in ultimo.values()]
+    con = [0] + [v[1] for v in ultimo.values()]
+
+    for valores, color, nombre in ((adm, C["acento"], "Admisión"), (con, C["naranja"], "Consulta")):
+        ax.step(t, valores, where="post", color=color, linewidth=1.6, label=nombre)
+        ax.fill_between(t, valores, step="post", color=color, alpha=0.12, linewidth=0)
+
+    cierre = resultado.params.duracion
+    ax.axvline(cierre, color=C["texto3"], linestyle="--", linewidth=1)
+    ax.annotate("cierre", (cierre, 1), xycoords=("data", "axes fraction"), xytext=(-3, -2),
+                textcoords="offset points", va="top", ha="right", fontsize=FUENTE - 1, color=C["texto2"])
+
+    ax.set_xlim(0, max(t[-1], cierre) + 5)
+    ax.set_ylim(0, max(max(adm), max(con), 1) + 0.5)
+    ax.yaxis.set_major_locator(MaxNLocator(integer=True))
+    ax.set_xlabel("Minuto de la jornada")
+    ax.set_ylabel("Pacientes en cola")
+    ax.legend(loc="upper left", ncols=2)
+
+
+# --------------------------------------------------------------------------- #
+#  Gráfico 2: espera por etapa (admisión vs consulta)
+# --------------------------------------------------------------------------- #
+def dibujar_esperas(fig, resultado, ind):
+    ax = _ejes(fig)
+    pacientes = resultado.pacientes
+    etapas = (("Admisión", [x.espera_admision for x in pacientes], ind["espera_admision"], C["acento"]),
+              ("Consulta", [x.espera_consulta for x in pacientes], ind["espera_consulta"], C["naranja"]))
+    for fila, (nombre, valores, promedio, color) in enumerate(etapas):
+        ax.barh(fila, promedio, height=0.55, color=color, alpha=0.25, zorder=1)
+        # Un punto por paciente, con un pequeño desplazamiento vertical fijo (no aleatorio)
+        desplazamiento = [((i * 37) % 11 - 5) * 0.035 for i in range(len(valores))]
+        ax.scatter(valores, [fila + d for d in desplazamiento], s=12, color=color, alpha=0.75,
+                   linewidths=0, zorder=2)
+        ax.annotate(f"{promedio:.1f} min", (promedio, fila + 0.3), xytext=(4, 0), textcoords="offset points",
+                    va="bottom", fontsize=FUENTE, fontweight="bold", color=C["texto"])
+
+    umbral = resultado.params.umbral_espera
+    ax.axvline(umbral, color=C["rojo"], linestyle="--", linewidth=1)
+    ax.annotate(f"umbral {umbral:g}", (umbral, 1), xycoords=("data", "axes fraction"), xytext=(-3, -2),
+                textcoords="offset points", va="top", ha="right", fontsize=FUENTE - 1, color=C["rojo"])
+
+    ax.set_yticks([0, 1], [e[0] for e in etapas])
+    ax.set_ylim(-0.6, 1.75)
+    maximo = max([umbral] + [v for e in etapas for v in e[1]])
+    ax.set_xlim(0, maximo * 1.1 + 1)
+    ax.set_xlabel("Minutos de espera")
+    ax.grid(axis="y", visible=False)
+
+
+# --------------------------------------------------------------------------- #
+#  Gráfico 3: utilización de recursos (cada ventanilla y cada médico)
+# --------------------------------------------------------------------------- #
+def utilizacion_por_servidor(resultado, inicio, fin, capacidad):
+    """Fracción de la jornada que estuvo ocupado cada servidor (solo minutos dentro del horario)."""
+    duracion = resultado.params.duracion
+    asignacion = asignar_servidores(resultado.pacientes, inicio, fin, capacidad)
+    ocupado = [0.0] * capacidad
+    for x in resultado.pacientes:
+        a, b = min(getattr(x, inicio), duracion), min(getattr(x, fin), duracion)
+        ocupado[asignacion[x.id]] += max(0.0, b - a)
+    return [o / duracion for o in ocupado]
+
+
+def dibujar_utilizacion(fig, resultado, ind):
+    ax = _ejes(fig)
+    p = resultado.params
+    ventanillas = utilizacion_por_servidor(resultado, "inicio_registro", "fin_registro", p.n_ventanillas)
+    medicos = utilizacion_por_servidor(resultado, "inicio_consulta", "fin_consulta", p.n_medicos)
+
+    nombres = [f"Ventan. {i + 1}" for i in range(len(ventanillas))] + \
+              [f"Médico {i + 1}" for i in range(len(medicos))]
+    valores = ventanillas + medicos
+    colores = [C["acento"]] * len(ventanillas) + [C["naranja"]] * len(medicos)
+    posiciones = list(range(len(valores)))[::-1]        # de arriba hacia abajo
+
+    ax.barh(posiciones, [1] * len(valores), height=0.6, color=C["control"], zorder=1)
+    ax.barh(posiciones, valores, height=0.6, color=colores, zorder=2)
+    for y, v in zip(posiciones, valores):
+        ax.annotate(f"{v:.0%}", (v, y), xytext=(4, 0), textcoords="offset points", va="center",
+                    fontsize=FUENTE, fontweight="bold", color=C["texto"])
+
+    promedio = ind["utilizacion_medicos"]
+    ax.axvline(promedio, color=C["texto2"], linestyle=":", linewidth=1)
+    ax.annotate(f"prom. {promedio:.0%}", (promedio, 1), xycoords=("data", "axes fraction"),
+                xytext=(0, 2), textcoords="offset points", ha="center", va="bottom",
+                fontsize=FUENTE - 1, color=C["texto2"])
+
+    ax.set_yticks(posiciones, nombres)
+    ax.set_xlim(0, 1.2)
+    ax.xaxis.set_major_formatter(PercentFormatter(1.0, decimals=0))
+    ax.set_xticks([0, 0.5, 1])
+    ax.set_xlabel("Tiempo ocupado")
+    ax.grid(axis="y", visible=False)
+
+
+if __name__ == "__main__":
+    # Prueba rápida: guarda los 3 gráficos como PNG (sin abrir la app)
+    from parametros import Parametros
+    from modelo import ejecutar_simulacion, calcular_indicadores
+
+    preparar_estilo()
+    res = ejecutar_simulacion(Parametros(), semilla=456)
+    ind = calcular_indicadores(res)
+    for nombre, dibujar in (("colas", lambda f: dibujar_colas(f, res)),
+                            ("esperas", lambda f: dibujar_esperas(f, res, ind)),
+                            ("utilizacion", lambda f: dibujar_utilizacion(f, res, ind))):
+        fig = nueva_figura()
+        dibujar(fig)
+        fig.savefig(f"prueba_{nombre}.png")
+        print("Guardado prueba_" + nombre + ".png")

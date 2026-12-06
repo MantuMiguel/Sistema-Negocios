@@ -28,6 +28,8 @@ import customtkinter as ctk
 from parametros import Parametros, ConfigMonteCarlo, MIN_REPLICAS_TRABAJO
 from modelo import ejecutar_simulacion, calcular_indicadores
 from vivo import VistaEnVivo
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+import graficos
 from estilo import (C, fuente, color_por_nivel, Tarjeta, TarjetaIndicador, Chip, Stepper, FilaNavegable,
                     separador, boton_principal, boton_secundario, titulo_seccion, estilo_tabla)
 
@@ -530,8 +532,8 @@ class AppClinica:
         pagina, self.subtitulo_jornada = self._nueva_pagina(
             "jornada", "Dashboard de la jornada", "La misma jornada de la simulación en vivo, con más detalle.",
             accion=("▶  Ver en vivo", lambda: self.ir_a("vivo")))
-        pagina.grid_rowconfigure(2, weight=1)
-        pagina.grid_rowconfigure(3, weight=2)
+        pagina.grid_rowconfigure(2, weight=3, minsize=270)
+        pagina.grid_rowconfigure(3, weight=1, minsize=170)
 
         indicadores = ctk.CTkFrame(pagina, fg_color="transparent")
         indicadores.grid(row=1, column=0, sticky="ew")
@@ -547,18 +549,23 @@ class AppClinica:
         for col in range(4):
             indicadores.grid_columnconfigure(col, weight=1, uniform="indicadores")
 
-        graficos = ctk.CTkFrame(pagina, fg_color="transparent")
-        graficos.grid(row=2, column=0, sticky="nsew", pady=(6, 12))
-        graficos.grid_rowconfigure(0, weight=1)
+        fila_graficos = ctk.CTkFrame(pagina, fg_color="transparent")
+        fila_graficos.grid(row=2, column=0, sticky="nsew", pady=(6, 12))
+        fila_graficos.grid_rowconfigure(0, weight=1)
         self.zonas_grafico = {}
+        self.figuras = {}          # clave -> (Figure, FigureCanvasTkAgg)
+        graficos.preparar_estilo()
         for i, (clave, titulo) in enumerate((("colas", "Colas en el tiempo"), ("esperas", "Espera por etapa"),
                                              ("utilizacion", "Utilización de recursos"))):
-            tarjeta = Tarjeta(graficos)
+            tarjeta = Tarjeta(fila_graficos)
             tarjeta.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 6, 0))
-            graficos.grid_columnconfigure(i, weight=2 if i == 0 else 1, uniform="graficos")
+            fila_graficos.grid_columnconfigure(i, weight=3 if i == 0 else 2, uniform="graficos")
             ctk.CTkLabel(tarjeta, text=titulo, font=fuente(13, "bold"), text_color=C["texto"]).pack(anchor="w", padx=16, pady=(12, 0))
-            ctk.CTkLabel(tarjeta, text="Gráfico en el siguiente paso", font=fuente(12),
-                         text_color=C["texto3"]).pack(expand=True)
+            figura = graficos.nueva_figura()
+            lienzo = FigureCanvasTkAgg(figura, master=tarjeta)
+            lienzo.get_tk_widget().configure(background=C["tarjeta"], highlightthickness=0, width=200, height=160)
+            lienzo.get_tk_widget().pack(fill="both", expand=True, padx=10, pady=(2, 10))
+            self.figuras[clave] = (figura, lienzo)
             self.zonas_grafico[clave] = tarjeta
 
         tabla = Tarjeta(pagina)
@@ -576,7 +583,7 @@ class AppClinica:
                     ("ini_con", "Inicio consulta", 115), ("fin_con", "Fin consulta", 105),
                     ("esp_con", "Espera consulta", 120), ("t_sis", "Tiempo en sistema", 130), ("estado", "Estado", 100))
         self.tabla_pacientes = ttk.Treeview(tabla, columns=[c[0] for c in columnas], show="headings",
-                                            style=self.estilo_tabla, height=6)
+                                            style=self.estilo_tabla, height=4)
         for clave, titulo, ancho in columnas:
             self.tabla_pacientes.heading(clave, text=titulo, anchor="e" if clave not in ("estado",) else "center")
             self.tabla_pacientes.column(clave, width=ancho, minwidth=50, anchor="e" if clave != "estado" else "center")
@@ -613,6 +620,8 @@ class AppClinica:
         t["utilizacion_medicos"].mostrar(porcentaje(u), "rojo" if u > 0.85 else ("naranja" if u < 0.5 else "verde"),
                                          f"admisión: {porcentaje(ind['utilizacion_admision'])}")
 
+        self._dibujar_graficos(resultado, ind)
+
         self.tabla_pacientes.delete(*self.tabla_pacientes.get_children())
         for x in resultado.pacientes:
             if x.inicio_consulta > p.duracion:
@@ -626,6 +635,14 @@ class AppClinica:
             self.tabla_pacientes.insert("", "end", values=[x.id] + [f"{v:.2f}" for v in numeros] + [estado],
                                         tags=(etiqueta,))
         self.mostrar_estado(f"Jornada simulada en {segundos:.2f} s · {ind['recibidos']} pacientes.")
+
+    def _dibujar_graficos(self, resultado, ind):
+        """Los 3 gráficos obligatorios de la jornada (la lógica de dibujo está en graficos.py)."""
+        graficos.dibujar_colas(self.figuras["colas"][0], resultado)
+        graficos.dibujar_esperas(self.figuras["esperas"][0], resultado, ind)
+        graficos.dibujar_utilizacion(self.figuras["utilizacion"][0], resultado, ind)
+        for _figura, lienzo in self.figuras.values():
+            lienzo.draw_idle()
 
     # ======================================================================= #
     #  Páginas que se completan en los siguientes pasos
