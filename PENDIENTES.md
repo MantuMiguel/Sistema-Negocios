@@ -44,6 +44,8 @@ Marca con `[x]` lo que se vaya cerrando.
 - [x] 19l. Letrero luminoso "Clínica Salud Integral" en la pared izquierda; "Admisión" en la pared del fondo
 - [x] 19m. Dashboard en vivo responsive: ancho según la ventana, KPIs 2x2, leyendas sobre el gráfico,
       columnas de la tabla repartidas; cambio entre paneles inmediato (escena en caché, sin saltos)
+- [x] 19n. Donas = utilización (igual que el modelo al cierre) + estado actual aparte; tabla
+      "Rendimiento por médico" con pastilla de estado y barra de utilización
 - [ ] 19j. (Opcional) Zoom con la rueda del mouse y arrastrar para mover la vista (útil con 6+ médicos)
 
 ## Fase B (continuación) — Dashboard y análisis
