@@ -74,7 +74,7 @@ class PanelEnVivo(ctk.CTkFrame):
             ctk.CTkLabel(tarjeta, text=titulo, font=fuente(12, "bold"), text_color=C["texto"]).pack(
                 anchor="w", padx=12, pady=(8, 0))
             figura = Figure(figsize=(3.6, 1.6), dpi=100, facecolor=C["tarjeta"], layout="constrained")
-            lienzo = FigureCanvasTkAgg(figura, master=tarjeta)
+            lienzo = graficos.LienzoSuave(figura, master=tarjeta)
             lienzo.get_tk_widget().configure(background=C["tarjeta"], highlightthickness=0, width=200, height=alto)
             lienzo.get_tk_widget().pack(fill="both", expand=True, padx=6, pady=(0, 8))
             self.figuras[clave] = (figura, lienzo)
@@ -177,8 +177,8 @@ class PanelEnVivo(ctk.CTkFrame):
         hora = 8 * 60 + t
         estado = ("Abierto" if t < res.params.duracion else
                   "Cerrado, terminando consultas" if t < res.fin_simulacion else "Jornada terminada")
-        self.etiqueta_minuto.configure(text=f"{int(hora // 60) % 24:02d}:{int(hora % 60):02d}  ·  "
-                                            f"minuto {t:.0f}  ·  {estado}")
+        self.etiqueta_minuto.configure(text=f"Jornada {res.semilla}  ·  {int(hora // 60) % 24:02d}:"
+                                            f"{int(hora % 60):02d}  ·  min {t:.0f}  ·  {estado}")
         self._actualizar_kpis(t)
         filas = graficos.estado_medicos(res, t, self.medico_de)
         resumen = [(o, a, round(f, 2)) for o, a, f in filas]

@@ -169,9 +169,40 @@ def guardar_resumen_csv(resumen, ruta, coma_decimal=True):
     _guardar_csv(ruta, encabezados, filas, coma_decimal)
 
 
-def guardar_comparacion_csv(resultados, ruta, coma_decimal=True):
-    encabezados, filas = tabla_comparativa(resultados)
+def guardar_jornada_csv(resultado, ruta, coma_decimal=True):
+    """Tabla de eventos de UNA jornada (un paciente por fila), como la hoja Simulación del Excel."""
+    from analisis import estado_paciente
+    encabezados = ["Paciente", "Entre llegadas", "Llegada", "Tiempo registro", "Inicio registro", "Fin registro",
+                   "Espera admisión", "Tiempo consulta", "Inicio consulta", "Fin consulta", "Espera consulta",
+                   "Tiempo en sistema", "Estado al cierre"]
+    duracion = resultado.params.duracion
+    filas = [(x.id, x.entre_llegada, x.llegada, x.t_registro, x.inicio_registro, x.fin_registro,
+              x.espera_admision, x.t_consulta, x.inicio_consulta, x.fin_consulta, x.espera_consulta,
+              x.tiempo_sistema, estado_paciente(x, duracion)[0]) for x in resultado.pacientes]
     _guardar_csv(ruta, encabezados, filas, coma_decimal)
+
+
+def guardar_indicadores_csv(indicadores, ruta, coma_decimal=True):
+    """Indicadores de UNA jornada (los de calcular_indicadores)."""
+    filas = [(ETIQUETAS.get(clave, clave), valor) for clave, valor in indicadores.items()]
+    _guardar_csv(ruta, ["Indicador", "Valor"], filas, coma_decimal)
+
+
+def guardar_comparacion_csv(resultados, ruta, coma_decimal=True):
+    """Medias por escenario + diferencia pareada contra el primero (actual) con su IC 95 %."""
+    encabezados, filas = tabla_comparativa(resultados)
+    nombres = list(resultados)
+    base = resultados[nombres[0]]["replicas"]
+    extra = []
+    for nombre in nombres[1:]:
+        extra += [f"Dif. {nombre}", "IC95 inf", "IC95 sup", "Significativa"]
+    filas_completas = []
+    for clave, fila in zip(CLAVES_COMPARACION, filas):
+        for nombre in nombres[1:]:
+            d = diferencia_pareada(resultados[nombre]["replicas"], base, clave)
+            fila = fila + (d["media"], d["ic95_inf"], d["ic95_sup"], "Sí" if d["significativa"] else "No")
+        filas_completas.append(fila)
+    _guardar_csv(ruta, tuple(encabezados) + tuple(extra), filas_completas, coma_decimal)
 
 
 # --------------------------------------------------------------------------- #

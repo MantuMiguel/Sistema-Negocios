@@ -67,18 +67,22 @@ class Tarjeta(ctk.CTkFrame):
 class TarjetaIndicador(Tarjeta):
     """Indicador: punto de color + título, valor grande y una línea de detalle."""
 
-    def __init__(self, master, titulo):
+    def __init__(self, master, titulo, compacta=False):
         super().__init__(master)
         self.columnconfigure(0, weight=1)
+        margen, arriba, abajo = (12, 10, 10) if compacta else (16, 14, 14)
         fila = ctk.CTkFrame(self, fg_color="transparent")
-        fila.grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 0))
+        fila.grid(row=0, column=0, sticky="ew", padx=margen, pady=(arriba, 0))
         self.punto = ctk.CTkFrame(fila, width=8, height=8, corner_radius=4, fg_color=C["texto3"])
-        self.punto.pack(side="left", padx=(0, 8))
-        ctk.CTkLabel(fila, text=titulo, font=fuente(12), text_color=C["texto2"], height=18).pack(side="left")
-        self.valor = ctk.CTkLabel(self, text="—", font=fuente(26, "bold"), text_color=C["texto"], height=36)
-        self.valor.grid(row=1, column=0, sticky="w", padx=16)
-        self.detalle = ctk.CTkLabel(self, text=" ", font=fuente(11), text_color=C["texto3"], height=16)
-        self.detalle.grid(row=2, column=0, sticky="w", padx=16, pady=(0, 14))
+        self.punto.pack(side="left", padx=(0, 6 if compacta else 8))
+        ctk.CTkLabel(fila, text=titulo, font=fuente(11 if compacta else 12), text_color=C["texto2"],
+                     height=16 if compacta else 18).pack(side="left")
+        self.valor = ctk.CTkLabel(self, text="—", font=fuente(20 if compacta else 26, "bold"), text_color=C["texto"],
+                                  height=28 if compacta else 36)
+        self.valor.grid(row=1, column=0, sticky="w", padx=margen)
+        self.detalle = ctk.CTkLabel(self, text=" ", font=fuente(10 if compacta else 11), text_color=C["texto3"],
+                                    height=14 if compacta else 16)
+        self.detalle.grid(row=2, column=0, sticky="w", padx=margen, pady=(0, abajo))
 
     def mostrar(self, valor, color=None, detalle=""):
         """color: 'verde', 'naranja', 'rojo', 'acento', 'celeste' o None. Naranja y rojo tiñen el valor."""

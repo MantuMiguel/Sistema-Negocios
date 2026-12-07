@@ -46,16 +46,30 @@ Marca con `[x]` lo que se vaya cerrando.
       columnas de la tabla repartidas; cambio entre paneles inmediato (escena en caché, sin saltos)
 - [x] 19n. Donas = utilización (igual que el modelo al cierre) + estado actual aparte; tabla
       "Rendimiento por médico" con pastilla de estado y barra de utilización
+- [x] 19o. Cambio En vivo ↔ Dashboard fluido (2,2 s → 0,05 s): la vista en vivo se superpone con place(),
+      solo la página visible queda montada y los gráficos se redibujan una vez al terminar de redimensionar
+- [x] 19p. Dashboard entendible: pestañas Análisis / Tabla de pacientes, 8 indicadores en una fila,
+      "Lectura de la jornada" (demanda, cuello de botella, riesgo, cierre), cada gráfico con pregunta,
+      cómo leerlo y conclusión automática (analisis.py); eje X en horas del día
 - [ ] 19j. (Opcional) Zoom con la rueda del mouse y arrastrar para mover la vista (útil con 6+ médicos)
 
 ## Fase B (continuación) — Dashboard y análisis
 - [x] 9. Dashboard · Gráfico 1: evolución de las colas en el tiempo
 - [x] 10. Dashboard · Gráfico 2: espera por etapa (admisión vs consulta)
 - [x] 11. Dashboard · Gráfico 3: utilización de recursos
-- [ ] 12. Monte Carlo · Gráfico 4: histograma (línea del umbral, P5/P95) + tabla de estadísticas
-- [ ] 13. Escenarios · Gráfico 5: comparación de los 3 escenarios + tabla
-- [ ] 15. Botón Exportar CSV (réplicas, resumen, escenarios)
-- [ ] 16. Sección "Validación" (Prueba 1 y 2 en tablas)
+- [x] 12. Monte Carlo · Gráfico 4: histograma (línea del umbral, P5/P95) + tabla de estadísticas
+      (selector de indicador, 4 tarjetas, corre en un hilo; 1000 jornadas en ~0,3 s)
+- [x] 13. Escenarios · Gráfico 5: comparación de los 3 escenarios + tabla (mismas semillas;
+      tarjetas por escenario, Δ contra el actual con IC 95 % y significancia, lectura automática)
+- [x] 15. Botón Exportar CSV: jornada (pacientes + indicadores), Monte Carlo (réplicas + resumen),
+      Escenarios (medias + Δ con IC 95 %) y Validación
+- [x] 16. Sección "Validación": veredicto por prueba, tabla Prueba 1 (38/38, 11/11 iguales),
+      gráfico z por indicador y tabla Prueba 2 (12 de 12 comparables) + Exportar CSV
+
+## Mejoras de la revisión contra el enunciado
+- [ ] 25. Comentarios didácticos en `modelo.py` (env, env.now, env.process, yield, env.timeout, Resource)
+      sin tocar la lógica: guion para "explicación del código" (2 pts)
+- [ ] 26. Limpieza antes de entregar: `Datos Excel (viejo).json`, `__pycache__`, ¿`app_simple.py`?
 
 ## Fase D — Entrega
 - [ ] 20. Prueba en Thonny y en otra PC (sin rutas absolutas)

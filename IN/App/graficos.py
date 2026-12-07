@@ -9,6 +9,7 @@ import math
 
 import matplotlib
 from matplotlib.figure import Figure
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.ticker import MaxNLocator, PercentFormatter
 
 from estilo import C
@@ -54,6 +55,31 @@ def _leyenda_arriba(ax):
               columnspacing=1.2, fontsize=FUENTE - 1)
 
 
+class LienzoSuave(FigureCanvasTkAgg):
+    """Lienzo de matplotlib que se redibuja UNA vez cuando el tamaño deja de cambiar.
+
+    Al mostrar u ocultar la barra lateral, Tk manda varios <Configure> seguidos; el
+    lienzo normal redibuja el gráfico en cada uno (lento). Aquí se espera 60 ms de calma.
+    """
+
+    def __init__(self, figura, master=None):
+        super().__init__(figura, master=master)
+        self._pendiente = None
+        self._evento = None
+
+    def resize(self, event):
+        self._evento = event
+        widget = self.get_tk_widget()
+        if self._pendiente is not None:
+            widget.after_cancel(self._pendiente)
+        self._pendiente = widget.after(60, self._aplicar_tamano)
+
+    def _aplicar_tamano(self):
+        self._pendiente = None
+        if self._evento is not None:
+            super().resize(self._evento)
+
+
 def nueva_figura():
     return Figure(figsize=(4, 2.6), dpi=100, facecolor=C["tarjeta"], layout="constrained")
 
@@ -87,14 +113,27 @@ def dibujar_colas(fig, resultado):
         ax.fill_between(t, valores, step="post", color=color, alpha=0.12, linewidth=0)
 
     cierre = resultado.params.duracion
+    fin = max(t[-1], cierre) + 5
+    ax.axvspan(cierre, fin, color=C["control"], alpha=0.7, linewidth=0, zorder=0)
     ax.axvline(cierre, color=C["texto3"], linestyle="--", linewidth=1)
     ax.annotate("cierre", (cierre, 1), xycoords=("data", "axes fraction"), xytext=(-3, -2),
                 textcoords="offset points", va="top", ha="right", fontsize=FUENTE - 1, color=C["texto2"])
 
-    ax.set_xlim(0, max(t[-1], cierre) + 5)
-    ax.set_ylim(0, max(max(adm), max(con), 1) + 0.5)
+    # Pico de la cola de consulta: el momento más congestionado del día
+    if max(con) > 0:
+        i = con.index(max(con))
+        ax.plot([t[i]], [con[i]], marker="o", markersize=5, color=C["naranja"], zorder=4)
+        ax.annotate(f"pico: {con[i]}", (t[i], con[i]), xytext=(0, 5), textcoords="offset points",
+                    ha="center", va="bottom", fontsize=FUENTE - 1, fontweight="bold", color=C["naranja"])
+
+    ax.set_xlim(0, fin)
+    ax.set_ylim(0, max(max(adm), max(con), 1) + 1)
     ax.yaxis.set_major_locator(MaxNLocator(integer=True))
-    ax.set_xlabel("Minuto de la jornada")
+    # Eje X en horas del día (la jornada abre a las 08:00): más claro que "minuto 240"
+    paso = 120 if fin > 300 else 60
+    marcas = list(range(0, int(fin) + 1, paso))
+    ax.set_xticks(marcas, [f"{8 + m // 60:02d}:{m % 60:02d}" for m in marcas])
+    ax.set_xlabel("Hora del día")
     ax.set_ylabel("Pacientes en cola")
     ax.legend(loc="upper left", ncols=2)
 
@@ -111,18 +150,17 @@ def dibujar_esperas(fig, resultado, ind):
         ax.barh(fila, promedio, height=0.55, color=color, alpha=0.25, zorder=1)
         # Un punto por paciente, con un pequeño desplazamiento vertical fijo (no aleatorio)
         desplazamiento = [((i * 37) % 11 - 5) * 0.035 for i in range(len(valores))]
-        ax.scatter(valores, [fila + d for d in desplazamiento], s=12, color=color, alpha=0.75,
+        ax.scatter(valores, [fila + d for d in desplazamiento], s=16, color=color, alpha=0.7,
                    linewidths=0, zorder=2)
-        ax.annotate(f"{promedio:.1f} min", (promedio, fila + 0.3), xytext=(4, 0), textcoords="offset points",
-                    va="bottom", fontsize=FUENTE, fontweight="bold", color=C["texto"])
+        ax.plot([promedio, promedio], [fila - 0.3, fila + 0.3], color=color, linewidth=2.2, zorder=3)
 
     umbral = resultado.params.umbral_espera
     ax.axvline(umbral, color=C["rojo"], linestyle="--", linewidth=1)
     ax.annotate(f"umbral {umbral:g}", (umbral, 1), xycoords=("data", "axes fraction"), xytext=(-3, -2),
                 textcoords="offset points", va="top", ha="right", fontsize=FUENTE - 1, color=C["rojo"])
 
-    ax.set_yticks([0, 1], [e[0] for e in etapas])
-    ax.set_ylim(-0.6, 1.75)
+    ax.set_yticks([0, 1], [f"{e[0]}\nprom. {e[2]:.1f} min" for e in etapas])
+    ax.set_ylim(-0.6, 1.6)
     maximo = max([umbral] + [v for e in etapas for v in e[1]])
     ax.set_xlim(0, maximo * 1.1 + 1)
     ax.set_xlabel("Minutos de espera")
@@ -155,23 +193,23 @@ def dibujar_utilizacion(fig, resultado, ind):
     colores = [C["acento"]] * len(ventanillas) + [C["naranja"]] * len(medicos)
     posiciones = list(range(len(valores)))[::-1]        # de arriba hacia abajo
 
-    ax.barh(posiciones, [1] * len(valores), height=0.6, color=C["control"], zorder=1)
+    ax.axvspan(0.85, 1.0, color=C["rojo"], alpha=0.07, linewidth=0, zorder=0)      # sobrecarga
+    ax.annotate("sobrecarga", (0.925, 1), xycoords=("data", "axes fraction"), xytext=(0, 2),
+                textcoords="offset points", ha="center", va="bottom", fontsize=FUENTE - 1, color=C["rojo"])
+    ax.barh(posiciones, [1] * len(valores), height=0.6, color=C["control"], zorder=1, alpha=0.6)
     ax.barh(posiciones, valores, height=0.6, color=colores, zorder=2)
     for y, v in zip(posiciones, valores):
-        ax.annotate(f"{v:.0%}", (v, y), xytext=(4, 0), textcoords="offset points", va="center",
-                    fontsize=FUENTE, fontweight="bold", color=C["texto"])
+        dentro = v > 0.25
+        ax.annotate(f"{v:.0%}", (v, y), xytext=(-5 if dentro else 4, 0), textcoords="offset points",
+                    va="center", ha="right" if dentro else "left", fontsize=FUENTE, fontweight="bold",
+                    color="white" if dentro else C["texto"], zorder=3)
 
-    promedio = ind["utilizacion_medicos"]
-    ax.axvline(promedio, color=C["texto2"], linestyle=":", linewidth=1)
-    ax.annotate(f"prom. {promedio:.0%}", (promedio, 1), xycoords=("data", "axes fraction"),
-                xytext=(0, 2), textcoords="offset points", ha="center", va="bottom",
-                fontsize=FUENTE - 1, color=C["texto2"])
 
     ax.set_yticks(posiciones, nombres)
-    ax.set_xlim(0, 1.2)
+    ax.set_xlim(0, 1.05)
     ax.xaxis.set_major_formatter(PercentFormatter(1.0, decimals=0))
     ax.set_xticks([0, 0.5, 1])
-    ax.set_xlabel("Tiempo ocupado")
+    ax.set_xlabel("% del horario ocupado")
     ax.grid(axis="y", visible=False)
 
 
@@ -268,6 +306,134 @@ def dibujar_colas_vivo(fig, resultado, t):
     ax.yaxis.set_major_locator(MaxNLocator(integer=True, nbins=3))
     ax.xaxis.set_major_locator(MaxNLocator(nbins=5))
     _leyenda_arriba(ax)
+
+
+# --------------------------------------------------------------------------- #
+#  Gráfico 4: histograma de Monte Carlo
+# --------------------------------------------------------------------------- #
+HISTOGRAMAS = {          # clave -> (título del eje X, es porcentaje, usa el umbral de espera)
+    "espera_consulta": ("Espera promedio para consulta (min)", False, True),
+    "tiempo_sistema": ("Tiempo promedio en el sistema (min)", False, False),
+    "utilizacion_medicos": ("Utilización de los médicos", True, False),
+    "pendientes": ("Pacientes pendientes al cierre", False, False),
+    "atendidos": ("Pacientes atendidos", False, False),
+}
+
+
+def dibujar_histograma(fig, replicas, clave, params, resumen):
+    """Distribución de un indicador en las N jornadas, con media, P5/P95 y (si aplica) el umbral."""
+    ax = _ejes(fig)
+    titulo_x, es_porcentaje, con_umbral = HISTOGRAMAS[clave]
+    datos = [r[clave] * (100 if es_porcentaje else 1) for r in replicas]
+    s = {k: v * (100 if es_porcentaje else 1) for k, v in resumen[clave].items() if isinstance(v, float)}
+    enteros = all(float(v).is_integer() for v in datos)
+    if enteros:                                              # conteos: una barra por valor
+        bins = [v - 0.5 for v in range(int(min(datos)), int(max(datos)) + 2)]
+    else:
+        bins = 30
+    umbral = params.umbral_espera if con_umbral else None
+    valores, bordes, barras = ax.hist(datos, bins=bins, color=C["acento"], alpha=0.85, edgecolor=C["tarjeta"],
+                                      linewidth=0.6)
+    if umbral is not None:                                   # las jornadas sobre el umbral, en rojo
+        for barra, izquierda in zip(barras, bordes[:-1]):
+            if izquierda >= umbral:
+                barra.set_facecolor(C["rojo"])
+    tope = max(valores) if len(valores) else 1
+    marcas = [(s["media"], C["texto"], "-", f"Media {s['media']:.1f}"),
+              (s["p5"], C["texto2"], "--", f"P5 {s['p5']:.1f}"),
+              (s["p95"], C["texto2"], "--", f"P95 {s['p95']:.1f}")]
+    if umbral is not None:
+        marcas.append((umbral, C["rojo"], ":", f"Umbral {umbral:g}"))
+    for x, color, estilo, texto in marcas:
+        ax.axvline(x, color=color, linestyle=estilo, linewidth=1.4, label=texto)
+    if umbral is not None:
+        mayor = sum(1 for v in datos if v > umbral) / len(datos)
+        ax.text(0.98, 0.95, f"{mayor:.1%} de las jornadas\nsupera {umbral:g} min", transform=ax.transAxes,
+                ha="right", va="top", fontsize=FUENTE, color=C["rojo"], fontweight="bold")
+    ax.set_ylim(0, tope * 1.18)
+    ax.set_xlabel(titulo_x + (" (%)" if es_porcentaje else ""))
+    ax.set_ylabel("Jornadas")
+    ax.legend(loc="upper left", fontsize=FUENTE - 1, ncols=2 if umbral is not None else 1)
+
+
+# --------------------------------------------------------------------------- #
+#  Gráfico 5: comparación de escenarios
+# --------------------------------------------------------------------------- #
+COLORES_ESCENARIO = ("#8E8E93", "#0A84FF", "#34C759")     # actual (gris), +1 médico, consulta más corta
+
+
+def dibujar_escenarios(fig, resultados, umbral):
+    """4 paneles con la media de cada escenario (mismas semillas): espera, riesgo, utilización y pendientes.
+
+    En la espera se dibuja el intervalo de confianza al 95 % de la media como bigote.
+    """
+    fig.clear()
+    nombres = list(resultados)
+    paneles = (("espera_consulta", "Espera prom. consulta (min)", 1, "{:.1f}"),
+               ("espera_mayor_umbral", f"P(espera > {umbral:g} min)", 100, "{:.1f} %"),
+               ("utilizacion_medicos", "Utilización médicos", 100, "{:.0f} %"),
+               ("pendientes", "Pendientes al cierre", 1, "{:.1f}"))
+    ejes = fig.subplots(1, len(paneles))
+    for ax, (clave, titulo, escala, formato) in zip(ejes, paneles):
+        ax.set_facecolor(C["tarjeta"])
+        medias = [resultados[n]["resumen"][clave]["media"] * escala for n in nombres]
+        errores = None
+        if clave == "espera_consulta":
+            errores = [(resultados[n]["resumen"][clave]["ic95_sup"] - resultados[n]["resumen"][clave]["media"])
+                       * escala for n in nombres]
+        posiciones = range(len(nombres))
+        ax.bar(posiciones, medias, color=COLORES_ESCENARIO[:len(nombres)], width=0.62, yerr=errores,
+               capsize=4, error_kw={"elinewidth": 1, "ecolor": C["texto2"]})
+        tope = max(medias) if medias and max(medias) > 0 else 1      # evita un eje 0–0
+        for x, v in zip(posiciones, medias):
+            ax.text(x, v + tope * 0.04 + (errores[x] if errores else 0), formato.format(v), ha="center",
+                    va="bottom", fontsize=FUENTE, fontweight="bold", color=C["texto"])
+        if clave == "utilizacion_medicos":
+            ax.axhline(85, color=C["rojo"], linestyle=":", linewidth=1)          # saturación orientativa
+        ax.set_ylim(0, tope * 1.3 + (max(errores) if errores else 0))
+        ax.set_xticks(list(posiciones))
+        ax.set_xticklabels([n.split(" (")[0].replace("Consulta ", "Consulta\n") for n in nombres],
+                           fontsize=FUENTE - 1)
+        ax.set_title(titulo, fontsize=FUENTE, color=C["texto"], pad=6)
+        ax.grid(axis="x", visible=False)
+        ax.tick_params(axis="y", labelsize=FUENTE - 1)
+
+
+
+COLORES_VEREDICTO = {"Comparable": "#34C759", "Aceptable": "#FF9500", "Diferente": "#FF3B30"}
+
+
+def dibujar_validacion(fig, filas):
+    """Prueba 2: diferencia estandarizada z (Python - Excel) por indicador.
+
+    Dentro de la franja verde (|z| <= 1,96) la diferencia se explica por el azar al 95 %.
+    """
+    fig.clear()
+    ax = fig.add_subplot(111)
+    ax.set_facecolor(C["tarjeta"])
+    filas = list(reversed(filas))                     # el primer indicador queda arriba
+    zs = [f["z"] for f in filas]
+    limite = max(3.5, max(abs(z) for z in zs) * 1.15) if zs else 3.5
+    ax.axvspan(-3.0, 3.0, color=COLORES_VEREDICTO["Aceptable"], alpha=0.08, linewidth=0)
+    ax.axvspan(-1.96, 1.96, color=COLORES_VEREDICTO["Comparable"], alpha=0.14, linewidth=0)
+    ax.axvline(0, color=C["texto3"], linewidth=0.8)
+    posiciones = range(len(filas))
+    ax.hlines(posiciones, 0, zs, color=C["borde"], linewidth=1.5)
+    ax.scatter(zs, posiciones, s=46, zorder=3, color=[COLORES_VEREDICTO[f["veredicto"]] for f in filas],
+               edgecolor="white", linewidth=0.8)
+    for y, f in zip(posiciones, filas):
+        ax.text(limite * 0.98, y, f"{f['diferencia_pct']:+.1f} %", ha="right", va="center",
+                fontsize=FUENTE - 1, color=C["texto2"])
+    ax.set_yticks(list(posiciones))
+    ax.set_yticklabels([f["etiqueta"] for f in filas], fontsize=FUENTE - 1)
+    ax.set_xlim(-limite, limite)
+    ax.set_xlabel("z = (media Python − media Excel) / error estándar de la diferencia    ·    a la derecha: dif. %",
+                  fontsize=FUENTE - 1, color=C["texto2"])
+    ax.grid(axis="y", visible=False)
+    ax.tick_params(axis="x", labelsize=FUENTE - 1)
+    ax.text(0, len(filas) - 0.35, "zona comparable (|z| ≤ 1,96)", ha="center", va="bottom",
+            fontsize=FUENTE - 1, color="#248A3D")
+    ax.set_ylim(-0.6, len(filas) - 0.1)
 
 
 if __name__ == "__main__":

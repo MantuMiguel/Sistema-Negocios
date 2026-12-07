@@ -21,15 +21,17 @@ import queue
 import threading
 import time
 import tkinter as tk
-from tkinter import ttk
+from tkinter import filedialog, ttk
 
 import customtkinter as ctk
 
-from parametros import Parametros, ConfigMonteCarlo, MIN_REPLICAS_TRABAJO
-from modelo import ejecutar_simulacion, calcular_indicadores
+from parametros import Parametros, ConfigMonteCarlo, MIN_REPLICAS_TRABAJO, escenarios_predefinidos
+from modelo import ejecutar_simulacion, calcular_indicadores, ETIQUETAS, INDICADORES_BINARIOS
+import montecarlo
+import validacion
+import analisis
 from vivo import VistaEnVivo
 from panel_vivo import PanelEnVivo
-from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 import graficos
 from estilo import (C, fuente, color_por_nivel, Tarjeta, TarjetaIndicador, Chip, Stepper, FilaNavegable,
                     separador, boton_principal, boton_secundario, titulo_seccion, estilo_tabla)
@@ -254,6 +256,10 @@ class AppClinica:
         self.botones_nav = {}
         self.botones_accion = []           # se desactivan mientras algo se está simulando
         self.ultima_jornada = None         # (ResultadoJornada, indicadores) para los gráficos
+        self.ultimo_mc = None              # (params, config, replicas, resumen) de la última corrida
+        self.mc_corriendo = False
+        self.ultimos_escenarios = None     # (params, config, resultados de comparar_escenarios)
+        self.ultima_validacion = None      # (datos del Excel, prueba 1, prueba 2)
         self.modal_parametros = None       # el modal abierto (para no abrir dos)
         self.estilo_tabla = estilo_tabla(root)
 
@@ -276,30 +282,16 @@ class AppClinica:
         self.contenedor.grid_rowconfigure(0, weight=1)
         self._crear_pie(principal)
         # Lo que se oculta en la simulación en vivo (pantalla completa).
-        self.marco_app = (self.lateral, linea_lateral, self.barra_superior, linea_superior, self.pie)
 
         self._crear_pagina_inicio()
         self._crear_pagina_vivo()
         self._crear_pagina_jornada()
-        self._crear_pagina_en_construccion(
-            "montecarlo", "Monte Carlo", "¿Qué tan seguido la espera supera el umbral?",
-            ["Tabla: media, mediana, desviación, mínimo, máximo, P5 y P95 de cada indicador",
-             "Gráfico 4: histograma de la espera para consulta con la línea del umbral",
-             "Probabilidad de espera > 20 min y de quedar pacientes pendientes",
-             "Exportar réplicas y resumen a CSV"])
-        self._crear_pagina_en_construccion(
-            "escenarios", "Escenarios", "¿Conviene contratar otro médico o acortar la consulta?",
-            ["Situación actual · +1 médico · consulta más corta, con las MISMAS jornadas",
-             "Gráfico 5: comparación de escenarios (espera, utilización, pendientes)",
-             "Diferencia frente a la situación actual con intervalo de confianza al 95 %",
-             "Exportar la comparación a CSV"])
-        self._crear_pagina_en_construccion(
-            "validacion", "Validación", "¿El modelo Python es el mismo que el del Excel con YASAI?",
-            ["Prueba 1: la jornada de ejemplo con los tiempos del Excel (debe coincidir al 100 %)",
-             "Prueba 2: 1000 jornadas Python vs 1000 de YASAI, con veredicto por indicador",
-             "Exportar la comparación a CSV"])
+        self._crear_pagina_montecarlo()
+        self._crear_pagina_escenarios()
+        self._crear_pagina_validacion()
 
         self._trabajo_jornada = None
+        self.desfase_jornada = 0           # "Otra jornada" en vivo: semilla base + desfase
         for var in self.valores.values():
             var.trace_add("write", lambda *_: self._al_cambiar_parametros())
         self._al_cambiar_parametros()
@@ -374,16 +366,25 @@ class AppClinica:
         return pagina, etiqueta
 
     def ir_a(self, clave):
-        # En vivo = pantalla completa: se ocultan la barra lateral, la superior y el pie.
-        # grid_remove() recuerda la posición, así que grid() los vuelve a poner igual.
-        completa = clave == "vivo"
-        for widget in self.marco_app:
-            if completa:
-                widget.grid_remove()
-            else:
-                widget.grid()
-        self.contenedor.grid_configure(padx=10 if completa else 28, pady=10 if completa else (20, 8))
-        self.paginas[clave].tkraise()
+        # En vivo = pantalla completa: la página se pone encima de toda la ventana (place),
+        # sin desmontar la barra lateral ni la superior (eso era lo que hacía lento el cambio).
+        if clave == "vivo":
+            self.pagina_vivo.place(x=0, y=0, relwidth=1, relheight=1)
+            self.pagina_vivo.lift()
+        else:
+            self.pagina_vivo.place_forget()
+            # Solo la página visible queda montada: las ocultas no se redimensionan ni redibujan.
+            for otra, pagina in self.paginas.items():
+                if otra != clave:
+                    pagina.grid_remove()
+            self.paginas[clave].grid()
+            self.paginas[clave].tkraise()
+        if clave == "validacion" and self.ultima_validacion is None and not self.mc_corriendo:
+            self._correr_validacion()
+        if clave == "escenarios" and self.ultimos_escenarios is None and not self.mc_corriendo:
+            self._correr_escenarios()
+        if clave == "montecarlo" and self.ultimo_mc is None and not self.mc_corriendo:
+            self._correr_montecarlo()                     # la primera vez se corre solo (tarda < 1 s)
         for c, boton in self.botones_nav.items():
             activo = c == clave
             boton.configure(fg_color=C["acento_suave"] if activo else "transparent",
@@ -478,20 +479,24 @@ class AppClinica:
     #  Simulación en vivo (Fase C)
     # ======================================================================= #
     def _crear_pagina_vivo(self):
-        """Pantalla principal: el plano ocupa toda la página (sin encabezado)."""
-        pagina = ctk.CTkFrame(self.contenedor, fg_color="transparent")
-        pagina.grid(row=0, column=0, sticky="nsew")
-        self.paginas["vivo"] = pagina
+        """Pantalla principal: el plano ocupa toda la ventana (sin encabezado).
+
+        Es hija de la ventana (no del contenedor) y se pone ENCIMA de todo con place():
+        así, al entrar o salir, la barra lateral y la superior no se desmontan ni se
+        reacomodan, y el cambio de vista es inmediato.
+        """
+        pagina = ctk.CTkFrame(self.root, fg_color=C["fondo"], corner_radius=0)
+        self.pagina_vivo = pagina
         pagina.grid_rowconfigure(0, weight=1)
         pagina.grid_columnconfigure(0, weight=1)
         self.vista_vivo = VistaEnVivo(pagina, al_ver_dashboard=lambda: self.ir_a("jornada"),
                                       al_otra_jornada=self._otra_jornada, al_parametros=self.abrir_parametros,
                                       al_cambiar_recurso=self._cambiar_recurso)
-        self.vista_vivo.grid(row=0, column=0, sticky="nsew")
+        self.vista_vivo.grid(row=0, column=0, sticky="nsew", padx=(10, 0), pady=10)
         # Dashboard en vivo a la derecha (como en FlexSim): se puede ocultar para ver solo la clínica
         self.panel_vivo = PanelEnVivo(pagina, obtener_minuto=lambda: self.vista_vivo.t,
                                       estilo_tabla=self.estilo_tabla, al_ocultar=lambda: self._mostrar_panel_vivo(False))
-        self.panel_vivo.grid(row=0, column=1, sticky="ns")
+        self.panel_vivo.grid(row=0, column=1, sticky="ns", padx=(0, 10), pady=10)
         self.boton_panel_vivo = ctk.CTkButton(pagina, text="‹  Dashboard en vivo", width=150, height=30,
                                               corner_radius=15, font=fuente(12, "bold"), fg_color=C["acento"],
                                               command=lambda: self._mostrar_panel_vivo(True))
@@ -530,12 +535,12 @@ class AppClinica:
         self.valores[clave].set(str(max(1, min(maximo, valor + delta))))
 
     def _otra_jornada(self):
-        """Siguiente semilla = otro día con otros pacientes (mismos parámetros)."""
-        try:
-            semilla = int(float(self.valores["semilla_base"].get().replace(",", ".")))
-        except ValueError:
-            semilla = int(VALORES_EXCEL["semilla_base"])
-        self.valores["semilla_base"].set(str(semilla + 1))
+        """Otro día con otros pacientes (semilla base + 1, + 2...).
+
+        No toca la semilla base de los parámetros: Monte Carlo debe seguir empezando en 456.
+        """
+        self.desfase_jornada += 1
+        self._programar_jornada()
 
     # ======================================================================= #
     #  Jornada compartida (la misma en la simulación en vivo y en el dashboard)
@@ -554,7 +559,7 @@ class AppClinica:
             return
         params, config, _ = datos
         inicio = time.time()
-        resultado = ejecutar_simulacion(params, config.semilla_base)
+        resultado = ejecutar_simulacion(params, config.semilla_base + self.desfase_jornada)
         indicadores = calcular_indicadores(resultado)
         self.vista_vivo.cargar(resultado)
         self.root.after(1500, self._precalentar_vivo)
@@ -568,49 +573,121 @@ class AppClinica:
         pagina, self.subtitulo_jornada = self._nueva_pagina(
             "jornada", "Dashboard de la jornada", "La misma jornada de la simulación en vivo, con más detalle.",
             accion=("▶  Ver en vivo", lambda: self.ir_a("vivo")))
-        pagina.grid_rowconfigure(2, weight=3, minsize=270)
-        pagina.grid_rowconfigure(3, weight=1, minsize=170)
+        pagina.grid_rowconfigure(2, weight=1)
 
-        indicadores = ctk.CTkFrame(pagina, fg_color="transparent")
-        indicadores.grid(row=1, column=0, sticky="ew")
-        definicion = (("recibidos", "Recibidos"), ("atendidos", "Atendidos"), ("pendientes", "Pendientes al cierre"),
-                      ("sin_iniciar_al_cierre", "Sin iniciar consulta"), ("espera_admision", "Espera admisión"),
-                      ("espera_consulta", "Espera consulta"), ("tiempo_sistema", "Tiempo en sistema"),
-                      ("utilizacion_medicos", "Utilización médicos"))
+        # Selector de vista: análisis (gráficos) o tabla de eventos de los pacientes
+        barra = ctk.CTkFrame(pagina, fg_color="transparent")
+        barra.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+        self.selector_jornada = ctk.CTkSegmentedButton(
+            barra, values=["Análisis", "Tabla de pacientes"], font=fuente(12), height=28,
+            selected_color=C["acento"], selected_hover_color=C["acento"], unselected_color=C["control"],
+            unselected_hover_color=C["control_hover"], text_color=C["texto"], command=self._cambiar_vista_jornada)
+        self.selector_jornada.set("Análisis")
+        self.selector_jornada.pack(side="left")
+        self.boton_csv_jornada = boton_secundario(barra, "⤓  Exportar CSV…", self._exportar_jornada)
+        self.boton_csv_jornada.pack(side="right")
+
+        self.vistas_jornada = {"Análisis": self._crear_vista_analisis(pagina),
+                               "Tabla de pacientes": self._crear_vista_pacientes(pagina)}
+        self._cambiar_vista_jornada("Análisis")
+
+    def _cambiar_vista_jornada(self, nombre):
+        for clave, vista in self.vistas_jornada.items():
+            if clave == nombre:
+                vista.grid(row=2, column=0, sticky="nsew")
+            else:
+                vista.grid_remove()
+
+    def _crear_vista_analisis(self, pagina):
+        vista = ctk.CTkFrame(pagina, fg_color="transparent")
+        vista.grid_columnconfigure(0, weight=1)
+        vista.grid_rowconfigure(2, weight=1, minsize=280)
+
+        # Indicadores de la jornada (una fila de 8 tarjetas compactas)
+        indicadores = ctk.CTkFrame(vista, fg_color="transparent")
+        indicadores.grid(row=0, column=0, sticky="ew")
+        definicion = (("recibidos", "Recibidos"), ("atendidos", "Atendidos"), ("pendientes", "Pendientes"),
+                      ("sin_iniciar_al_cierre", "Sin iniciar"), ("espera_admision", "Espera admisión"),
+                      ("espera_consulta", "Espera consulta"), ("tiempo_sistema", "Tiempo total"),
+                      ("utilizacion_medicos", "Uso médicos"))
         self.tarjetas = {}
         for i, (clave, titulo) in enumerate(definicion):
-            tarjeta = TarjetaIndicador(indicadores, titulo)
-            tarjeta.grid(row=i // 4, column=i % 4, sticky="nsew", padx=(0 if i % 4 == 0 else 6, 0), pady=(0, 6))
+            tarjeta = TarjetaIndicador(indicadores, titulo, compacta=True)
+            tarjeta.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 6, 0))
             self.tarjetas[clave] = tarjeta
-        for col in range(4):
+        for col in range(8):
             indicadores.grid_columnconfigure(col, weight=1, uniform="indicadores")
 
-        fila_graficos = ctk.CTkFrame(pagina, fg_color="transparent")
-        fila_graficos.grid(row=2, column=0, sticky="nsew", pady=(6, 12))
+        # Lectura de la jornada: 4 ideas clave en lenguaje simple
+        lectura = Tarjeta(vista)
+        lectura.grid(row=1, column=0, sticky="ew", pady=(6, 12))
+        cabecera = ctk.CTkFrame(lectura, fg_color="transparent")
+        cabecera.grid(row=0, column=0, columnspan=4, sticky="ew", padx=16, pady=(12, 2))
+        ctk.CTkLabel(cabecera, text="Lectura de la jornada", font=fuente(13, "bold"),
+                     text_color=C["texto"]).pack(side="left")
+        ctk.CTkLabel(cabecera, text="Es UNA jornada (un día posible). Para decidir, mira Monte Carlo y Escenarios.",
+                     font=fuente(11), text_color=C["texto3"]).pack(side="right")
+        self.ideas_jornada = []
+        for i in range(4):
+            lectura.grid_columnconfigure(i, weight=1, uniform="ideas")
+            celda = ctk.CTkFrame(lectura, fg_color="transparent")
+            celda.grid(row=1, column=i, sticky="new", padx=(16 if i == 0 else 8, 16 if i == 3 else 8), pady=(4, 14))
+            celda.grid_columnconfigure(1, weight=1)
+            punto = ctk.CTkFrame(celda, width=8, height=8, corner_radius=4, fg_color=C["texto3"])
+            punto.grid(row=0, column=0, sticky="w", padx=(0, 6))
+            titulo = ctk.CTkLabel(celda, text="—", font=fuente(12, "bold"), text_color=C["texto"], anchor="w",
+                                  height=18)
+            titulo.grid(row=0, column=1, sticky="ew")
+            texto = ctk.CTkLabel(celda, text=" ", font=fuente(11), text_color=C["texto2"], anchor="nw",
+                                 justify="left")
+            texto.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(2, 0))
+            celda.bind("<Configure>", lambda e, l=texto: l.configure(wraplength=max(120, e.width - 4)))
+            self.ideas_jornada.append((punto, titulo, texto))
+
+        # Los 3 gráficos obligatorios de la jornada, cada uno con su pregunta y su conclusión
+        fila_graficos = ctk.CTkFrame(vista, fg_color="transparent")
+        fila_graficos.grid(row=2, column=0, sticky="nsew")
         fila_graficos.grid_rowconfigure(0, weight=1)
-        self.zonas_grafico = {}
-        self.figuras = {}          # clave -> (Figure, FigureCanvasTkAgg)
+        self.figuras = {}          # clave -> (Figure, LienzoSuave)
+        self.conclusiones_graficos = {}
         graficos.preparar_estilo()
-        for i, (clave, titulo) in enumerate((("colas", "Colas en el tiempo"), ("esperas", "Espera por etapa"),
-                                             ("utilizacion", "Utilización de recursos"))):
+        definicion = (
+            ("colas", "Gráfico 1 · ¿Cuándo se forman las colas?",
+             "Pacientes esperando en cada minuto del día. La zona gris es después del cierre."),
+            ("esperas", "Gráfico 2 · ¿En qué etapa se espera más?",
+             "Cada punto es un paciente; la raya gruesa es el promedio. Línea roja = umbral."),
+            ("utilizacion", "Gráfico 3 · ¿Qué tan ocupados están?",
+             "% del horario que cada recurso pasó atendiendo. Sobre 85 % = sobrecarga."))
+        for i, (clave, titulo, ayuda) in enumerate(definicion):
             tarjeta = Tarjeta(fila_graficos)
             tarjeta.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 6, 0))
             fila_graficos.grid_columnconfigure(i, weight=3 if i == 0 else 2, uniform="graficos")
-            ctk.CTkLabel(tarjeta, text=titulo, font=fuente(13, "bold"), text_color=C["texto"]).pack(anchor="w", padx=16, pady=(12, 0))
+            ctk.CTkLabel(tarjeta, text=titulo, font=fuente(13, "bold"), text_color=C["texto"],
+                         anchor="w").pack(fill="x", padx=16, pady=(12, 0))
+            etiqueta_ayuda = ctk.CTkLabel(tarjeta, text=ayuda, font=fuente(11), text_color=C["texto3"],
+                                          anchor="w", justify="left")
+            etiqueta_ayuda.pack(fill="x", padx=16)
+            conclusion = ctk.CTkLabel(tarjeta, text=" ", font=fuente(11, "bold"), text_color=C["texto2"],
+                                      anchor="w", justify="left", fg_color=C["fondo"], corner_radius=8)
+            conclusion.pack(side="bottom", fill="x", padx=12, pady=(0, 12), ipady=5, ipadx=4)
+            tarjeta.bind("<Configure>", lambda e, ls=(etiqueta_ayuda, conclusion): [
+                l.configure(wraplength=max(140, e.width - 44)) for l in ls])
             figura = graficos.nueva_figura()
-            lienzo = FigureCanvasTkAgg(figura, master=tarjeta)
+            lienzo = graficos.LienzoSuave(figura, master=tarjeta)
             lienzo.get_tk_widget().configure(background=C["tarjeta"], highlightthickness=0, width=200, height=160)
-            lienzo.get_tk_widget().pack(fill="both", expand=True, padx=10, pady=(2, 10))
+            lienzo.get_tk_widget().pack(fill="both", expand=True, padx=10, pady=(2, 4))
             self.figuras[clave] = (figura, lienzo)
-            self.zonas_grafico[clave] = tarjeta
+            self.conclusiones_graficos[clave] = conclusion
+        return vista
 
+    def _crear_vista_pacientes(self, pagina):
         tabla = Tarjeta(pagina)
-        tabla.grid(row=3, column=0, sticky="nsew")
         tabla.grid_columnconfigure(0, weight=1)
         tabla.grid_rowconfigure(1, weight=1)
         cabecera = ctk.CTkFrame(tabla, fg_color="transparent")
         cabecera.grid(row=0, column=0, columnspan=2, sticky="ew", padx=16, pady=(12, 4))
-        ctk.CTkLabel(cabecera, text="Pacientes", font=fuente(13, "bold"), text_color=C["texto"]).pack(side="left")
+        ctk.CTkLabel(cabecera, text="Tabla de eventos · un paciente por fila (minutos desde la apertura)",
+                     font=fuente(13, "bold"), text_color=C["texto"]).pack(side="left")
         for texto, color in (("Sin iniciar", "rojo"), ("Pendiente", "naranja"), ("Atendido", "verde")):
             Chip(cabecera, texto, color).pack(side="right", padx=(6, 0))
 
@@ -619,7 +696,7 @@ class AppClinica:
                     ("ini_con", "Inicio consulta", 115), ("fin_con", "Fin consulta", 105),
                     ("esp_con", "Espera consulta", 120), ("t_sis", "Tiempo en sistema", 130), ("estado", "Estado", 100))
         self.tabla_pacientes = ttk.Treeview(tabla, columns=[c[0] for c in columnas], show="headings",
-                                            style=self.estilo_tabla, height=4)
+                                            style=self.estilo_tabla, height=12)
         for clave, titulo, ancho in columnas:
             self.tabla_pacientes.heading(clave, text=titulo, anchor="e" if clave not in ("estado",) else "center")
             self.tabla_pacientes.column(clave, width=ancho, minwidth=50, anchor="e" if clave != "estado" else "center")
@@ -629,6 +706,7 @@ class AppClinica:
         barra = ctk.CTkScrollbar(tabla, command=self.tabla_pacientes.yview)
         barra.grid(row=1, column=1, sticky="ns", padx=(0, 6), pady=(0, 12))
         self.tabla_pacientes.configure(yscrollcommand=barra.set)
+        return tabla
 
     def _mostrar_jornada(self, resultado, ind, segundos):
         p = resultado.params
@@ -639,38 +717,59 @@ class AppClinica:
         umbral = p.umbral_espera
         u = ind["utilizacion_medicos"]
         t = self.tarjetas
-        t["recibidos"].mostrar(str(ind["recibidos"]), "celeste", f"{ind['recibidos'] / (p.duracion / 60):.1f} por hora")
+        t["recibidos"].mostrar(str(ind["recibidos"]), "celeste", f"{ind['recibidos'] / (p.duracion / 60):.1f} / hora")
         t["atendidos"].mostrar(str(ind["atendidos"]), "verde",
-                               f"{ind['atendidos'] / ind['recibidos']:.0%} de los recibidos" if ind["recibidos"] else "")
+                               f"{ind['atendidos'] / ind['recibidos']:.0%} del total" if ind["recibidos"] else "")
         t["pendientes"].mostrar(str(ind["pendientes"]), "naranja" if ind["pendientes"] else "verde",
-                                "terminan después del cierre")
+                                "al cerrar")
         t["sin_iniciar_al_cierre"].mostrar(str(ind["sin_iniciar_al_cierre"]),
-                                           "rojo" if ind["sin_iniciar_al_cierre"] else "verde", "aún en cola al cerrar")
+                                           "rojo" if ind["sin_iniciar_al_cierre"] else "verde", "en cola al cerrar")
         t["espera_admision"].mostrar(minutos(ind["espera_admision"]),
                                      color_por_nivel(ind["espera_admision"], umbral / 2, umbral),
-                                     f"cola máxima: {ind['cola_max_admision']}")
+                                     f"cola máx. {ind['cola_max_admision']}")
         t["espera_consulta"].mostrar(minutos(ind["espera_consulta"]),
                                      color_por_nivel(ind["espera_consulta"], umbral / 2, umbral),
-                                     f"cola máxima: {ind['cola_max_consulta']} · umbral {umbral:g} min")
-        t["tiempo_sistema"].mostrar(minutos(ind["tiempo_sistema"]), "acento", "de la llegada a la salida")
-        t["utilizacion_medicos"].mostrar(porcentaje(u), "rojo" if u > 0.85 else ("naranja" if u < 0.5 else "verde"),
+                                     f"cola máx. {ind['cola_max_consulta']}")
+        t["tiempo_sistema"].mostrar(minutos(ind["tiempo_sistema"]), "acento", "llegada → salida")
+        t["utilizacion_medicos"].mostrar(porcentaje(u), "rojo" if u >= analisis.SATURACION else
+                                         ("naranja" if u < analisis.OCIOSO else "verde"),
                                          f"admisión: {porcentaje(ind['utilizacion_admision'])}")
 
+        for (punto, titulo, texto), (color, encabezado, frase) in zip(self.ideas_jornada,
+                                                                       analisis.lectura_jornada(resultado, ind)):
+            punto.configure(fg_color=C[color])
+            titulo.configure(text=encabezado)
+            texto.configure(text=frase)
+
         self._dibujar_graficos(resultado, ind)
+        self.conclusiones_graficos["colas"].configure(text="→ " + analisis.conclusion_colas(resultado))
+        self.conclusiones_graficos["esperas"].configure(text="→ " + analisis.conclusion_esperas(resultado, ind))
+        self.conclusiones_graficos["utilizacion"].configure(text="→ " + analisis.conclusion_utilizacion(ind))
 
         self.tabla_pacientes.delete(*self.tabla_pacientes.get_children())
         for x in resultado.pacientes:
-            if x.inicio_consulta > p.duracion:
-                estado, etiqueta = "Sin iniciar", "sin_iniciar"
-            elif x.fin_consulta > p.duracion:
-                estado, etiqueta = "Pendiente", "pendiente"
-            else:
-                estado, etiqueta = "Atendido", ""
+            estado, etiqueta = analisis.estado_paciente(x, p.duracion)
             numeros = (x.llegada, x.inicio_registro, x.fin_registro, x.espera_admision,
                        x.inicio_consulta, x.fin_consulta, x.espera_consulta, x.tiempo_sistema)
             self.tabla_pacientes.insert("", "end", values=[x.id] + [f"{v:.2f}" for v in numeros] + [estado],
                                         tags=(etiqueta,))
         self.mostrar_estado(f"Jornada simulada en {segundos:.2f} s · {ind['recibidos']} pacientes.")
+
+    def _exportar_jornada(self):
+        """Dos CSV: la tabla de eventos (un paciente por fila) y los indicadores de la jornada."""
+        if getattr(self, "ultima_jornada", None) is None:
+            self.mostrar_estado("Todavía no hay una jornada simulada.")
+            return
+        resultado, ind = self.ultima_jornada
+        ruta = filedialog.asksaveasfilename(
+            title="Exportar jornada", defaultextension=".csv", filetypes=[("CSV", "*.csv")],
+            initialfile=f"jornada_semilla_{resultado.semilla}.csv")
+        if not ruta:
+            return
+        base = ruta[:-4] if ruta.lower().endswith(".csv") else ruta
+        montecarlo.guardar_jornada_csv(resultado, base + "_pacientes.csv")
+        montecarlo.guardar_indicadores_csv(ind, base + "_indicadores.csv")
+        self.mostrar_estado(f"Guardado: {base}_pacientes.csv y {base}_indicadores.csv")
 
     def _dibujar_graficos(self, resultado, ind):
         """Los 3 gráficos obligatorios de la jornada (la lógica de dibujo está en graficos.py)."""
@@ -681,20 +780,583 @@ class AppClinica:
             lienzo.draw_idle()
 
     # ======================================================================= #
-    #  Páginas que se completan en los siguientes pasos
+    #  Monte Carlo (gráfico 4 + tabla de estadísticas)
     # ======================================================================= #
-    def _crear_pagina_en_construccion(self, clave, titulo, pregunta, contenido):
-        pagina, _ = self._nueva_pagina(clave, titulo, pregunta)
-        titulo_seccion(pagina, "Qué tendrá esta sección").grid(row=1, column=0, sticky="w", pady=(0, 8))
+    MC_INDICADORES = (("espera_consulta", "Espera consulta"), ("tiempo_sistema", "Tiempo en sistema"),
+                      ("utilizacion_medicos", "Utilización"), ("pendientes", "Pendientes"),
+                      ("atendidos", "Atendidos"))
+
+    def _crear_pagina_montecarlo(self):
+        pagina, self.subtitulo_mc = self._nueva_pagina(
+            "montecarlo", "Monte Carlo", "¿Qué tan seguido la espera supera el umbral? (N jornadas, una semilla distinta cada una)",
+            accion=("▶  Correr Monte Carlo", self._correr_montecarlo))
+        pagina.grid_rowconfigure(2, weight=3, minsize=280)
+        pagina.grid_rowconfigure(3, weight=2, minsize=220)
+
+        fila = ctk.CTkFrame(pagina, fg_color="transparent")
+        fila.grid(row=1, column=0, sticky="ew")
+        self.tarjetas_mc = {}
+        for i, (clave, titulo) in enumerate((("jornadas", "Jornadas simuladas"), ("espera", "Espera consulta (media)"),
+                                             ("p_umbral", "P(espera > umbral)"), ("p_pendientes", "P(quedan pendientes)"))):
+            tarjeta = TarjetaIndicador(fila, titulo)
+            tarjeta.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 6, 0), pady=(0, 6))
+            fila.grid_columnconfigure(i, weight=1, uniform="mc")
+            self.tarjetas_mc[clave] = tarjeta
+
+        # Gráfico 4 con selector de indicador
         tarjeta = Tarjeta(pagina)
-        tarjeta.grid(row=2, column=0, sticky="ew")
-        for linea in contenido:
-            fila = ctk.CTkFrame(tarjeta, fg_color="transparent")
-            fila.pack(fill="x", padx=16, pady=6)
-            ctk.CTkFrame(fila, width=6, height=6, corner_radius=3, fg_color=C["acento"]).pack(side="left", padx=(0, 12))
-            ctk.CTkLabel(fila, text=linea, font=fuente(13), text_color=C["texto"]).pack(side="left")
-        ctk.CTkLabel(pagina, text="EN CONSTRUCCIÓN", font=fuente(11, "bold"), corner_radius=6, height=24,
-                     fg_color=C["naranja_suave"], text_color=C["naranja"]).grid(row=3, column=0, sticky="w", pady=12, ipadx=8)
+        tarjeta.grid(row=2, column=0, sticky="nsew", pady=(6, 12))
+        cabecera = ctk.CTkFrame(tarjeta, fg_color="transparent")
+        cabecera.pack(fill="x", padx=16, pady=(12, 0))
+        ctk.CTkLabel(cabecera, text="Gráfico 4 · Histograma de Monte Carlo", font=fuente(13, "bold"),
+                     text_color=C["texto"]).pack(side="left")
+        nombres = [n for _, n in self.MC_INDICADORES]
+        self.selector_mc = ctk.CTkSegmentedButton(cabecera, values=nombres, font=fuente(12), height=28,
+                                                  selected_color=C["acento"], selected_hover_color=C["acento"],
+                                                  unselected_color=C["control"], unselected_hover_color=C["control_hover"],
+                                                  text_color=C["texto"], command=lambda _v: self._dibujar_histograma())
+        self.selector_mc.set(nombres[0])
+        self.selector_mc.pack(side="right")
+        self.figura_mc = graficos.nueva_figura()
+        self.lienzo_mc = graficos.LienzoSuave(self.figura_mc, master=tarjeta)
+        self.lienzo_mc.get_tk_widget().configure(background=C["tarjeta"], highlightthickness=0, width=300, height=200)
+        self.lienzo_mc.get_tk_widget().pack(fill="both", expand=True, padx=10, pady=(4, 10))
+
+        # Tabla de estadísticas por indicador
+        tabla = Tarjeta(pagina)
+        tabla.grid(row=3, column=0, sticky="nsew")
+        tabla.grid_columnconfigure(0, weight=1)
+        tabla.grid_rowconfigure(1, weight=1)
+        cabecera = ctk.CTkFrame(tabla, fg_color="transparent")
+        cabecera.grid(row=0, column=0, columnspan=2, sticky="ew", padx=16, pady=(12, 4))
+        ctk.CTkLabel(cabecera, text="Estadísticas por indicador", font=fuente(13, "bold"),
+                     text_color=C["texto"]).pack(side="left")
+        self.boton_csv_mc = boton_secundario(cabecera, "⤓  Exportar CSV…", self._exportar_montecarlo)
+        self.boton_csv_mc.pack(side="right")
+        columnas = (("indicador", "Indicador", 280), ("media", "Media", 90), ("mediana", "Mediana", 90),
+                    ("desv", "Desv. est.", 90), ("min", "Mínimo", 80), ("max", "Máximo", 80),
+                    ("p5", "P5", 80), ("p95", "P95", 80))
+        self.tabla_mc = ttk.Treeview(tabla, columns=[c[0] for c in columnas], show="headings",
+                                     style=self.estilo_tabla, height=5)
+        for clave, titulo, ancho in columnas:
+            self.tabla_mc.heading(clave, text=titulo, anchor="w" if clave == "indicador" else "e")
+            self.tabla_mc.column(clave, width=ancho, minwidth=60, anchor="w" if clave == "indicador" else "e",
+                                 stretch=clave == "indicador")
+        self.tabla_mc.tag_configure("probabilidad", background=C["acento_suave"])
+        self.tabla_mc.grid(row=1, column=0, sticky="nsew", padx=(12, 0), pady=(0, 12))
+        barra = ctk.CTkScrollbar(tabla, command=self.tabla_mc.yview)
+        barra.grid(row=1, column=1, sticky="ns", padx=(0, 6), pady=(0, 12))
+        self.tabla_mc.configure(yscrollcommand=barra.set)
+
+    def _correr_montecarlo(self):
+        datos = self._datos_validos()
+        if datos is None or self.mc_corriendo:
+            return
+        params, config, _ = datos
+        self.mc_corriendo = True
+        for boton in self.botones_accion + [self.boton_csv_mc]:
+            boton.configure(state="disabled")
+        self.progreso.set(0)
+        self.mostrar_estado(f"Simulando {config.n_replicas} jornadas…")
+        inicio = time.time()
+
+        def al_avanzar(hechas, total):
+            self.progreso.set(hechas / total)
+            self.mostrar_estado(f"Simulando jornadas… {hechas} de {total}")
+
+        def al_terminar(replicas):
+            self._fin_montecarlo()
+            resumen = montecarlo.resumen_estadistico(replicas)
+            self.ultimo_mc = (params, config, replicas, resumen)
+            self._mostrar_montecarlo(time.time() - inicio)
+
+        def al_fallar(error):
+            self._fin_montecarlo()
+            self.mostrar_estado(f"Error en Monte Carlo: {error}")
+
+        TareaEnSegundoPlano(self.root, al_avanzar, al_terminar, al_fallar).iniciar(
+            lambda progreso: montecarlo.ejecutar_montecarlo(params, config, progreso))
+
+    def _fin_montecarlo(self):
+        self.mc_corriendo = False
+        self.progreso.set(1)
+        for boton in self.botones_accion + [self.boton_csv_mc]:
+            boton.configure(state="normal")
+
+    def _mostrar_montecarlo(self, segundos):
+        params, config, replicas, resumen = self.ultimo_mc
+        n = len(replicas)
+        umbral = params.umbral_espera
+        self.subtitulo_mc.configure(
+            text=f"{n} jornadas · semillas {config.semilla_base} a {config.semilla_base + n - 1} · "
+                 f"{params.n_medicos} médicos · {params.n_ventanillas} ventanilla(s)", text_color=C["texto2"])
+        espera = resumen["espera_consulta"]
+        p_umbral = resumen["espera_mayor_umbral"]["media"]
+        p_pend = resumen["hay_pendientes"]["media"]
+        t = self.tarjetas_mc
+        t["jornadas"].mostrar(str(n), "acento" if n >= MIN_REPLICAS_TRABAJO else "naranja",
+                              f"mínimo pedido: {MIN_REPLICAS_TRABAJO} · {segundos:.1f} s")
+        t["espera"].mostrar(minutos(espera["media"]), color_por_nivel(espera["media"], umbral / 2, umbral),
+                            f"IC 95 %: {espera['ic95_inf']:.1f} – {espera['ic95_sup']:.1f} min")
+        t["p_umbral"].mostrar(porcentaje(p_umbral), color_por_nivel(p_umbral, 0.05, 0.15),
+                              f"jornadas con espera prom. > {umbral:g} min")
+        t["p_pendientes"].mostrar(porcentaje(p_pend), color_por_nivel(p_pend, 0.5, 0.8),
+                                  f"mediana sin iniciar al cierre: {resumen['sin_iniciar_al_cierre']['mediana']:g}")
+        self._dibujar_histograma()
+        self.tabla_mc.delete(*self.tabla_mc.get_children())
+        for clave in montecarlo.CLAVES_RESUMEN:
+            s = resumen[clave]
+            es_pct = clave.startswith("utilizacion") or clave in INDICADORES_BINARIOS
+            formato = (lambda v: f"{v * 100:.1f} %") if es_pct else (lambda v: f"{v:.2f}")
+            nombre = ETIQUETAS[clave]
+            if clave in INDICADORES_BINARIOS:                   # su media es una probabilidad
+                nombre = {"espera_mayor_umbral": f"P(espera prom. consulta > {umbral:g} min)",
+                          "hay_pendientes": "P(quedan pendientes al cierre)"}.get(clave, nombre)
+            valores = [formato(s[k]) for k in ("media", "mediana", "desviacion", "minimo", "maximo", "p5", "p95")]
+            self.tabla_mc.insert("", "end", values=[nombre] + valores,
+                                 tags=("probabilidad",) if clave in INDICADORES_BINARIOS else ())
+        self.mostrar_estado(f"Monte Carlo listo: {n} jornadas en {segundos:.1f} s.")
+
+    def _dibujar_histograma(self):
+        if self.ultimo_mc is None:
+            return
+        params, _, replicas, resumen = self.ultimo_mc
+        clave = dict((n, c) for c, n in self.MC_INDICADORES)[self.selector_mc.get()]
+        graficos.dibujar_histograma(self.figura_mc, replicas, clave, params, resumen)
+        self.lienzo_mc.draw_idle()
+
+    def _exportar_montecarlo(self):
+        """Guarda dos CSV (con ; y coma decimal, para Excel en español): réplicas y resumen."""
+        if self.ultimo_mc is None:
+            self.mostrar_estado("Primero corre Monte Carlo.")
+            return
+        _, config, replicas, resumen = self.ultimo_mc
+        ruta = filedialog.asksaveasfilename(
+            title="Exportar Monte Carlo", defaultextension=".csv", filetypes=[("CSV", "*.csv")],
+            initialfile=f"montecarlo_{len(replicas)}_jornadas.csv")
+        if not ruta:
+            return
+        base = ruta[:-4] if ruta.lower().endswith(".csv") else ruta
+        montecarlo.guardar_replicas_csv(replicas, base + "_replicas.csv")
+        montecarlo.guardar_resumen_csv(resumen, base + "_resumen.csv")
+        self.mostrar_estado(f"Guardado: {base}_replicas.csv y {base}_resumen.csv")
+
+    # ======================================================================= #
+    #  Escenarios (gráfico 5 + comparación con las mismas semillas)
+    # ======================================================================= #
+    def _crear_pagina_escenarios(self):
+        pagina, self.subtitulo_esc = self._nueva_pagina(
+            "escenarios", "Escenarios",
+            "¿Conviene contratar otro médico o acortar la consulta? (las mismas jornadas en los 3)",
+            accion=("▶  Comparar escenarios", self._correr_escenarios))
+        pagina.grid_rowconfigure(3, weight=3, minsize=260)
+        pagina.grid_rowconfigure(4, weight=2, minsize=200)
+
+        # Tres tarjetas, una por escenario (el color coincide con el del gráfico 5)
+        fila = ctk.CTkFrame(pagina, fg_color="transparent")
+        fila.grid(row=1, column=0, sticky="ew")
+        self.tarjetas_esc = []
+        for i in range(3):
+            fila.grid_columnconfigure(i, weight=1, uniform="esc")
+            tarjeta = Tarjeta(fila)
+            tarjeta.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 6, 0))
+            tarjeta.grid_columnconfigure(0, weight=1)
+            cabecera = ctk.CTkFrame(tarjeta, fg_color="transparent")
+            cabecera.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 0))
+            ctk.CTkFrame(cabecera, width=10, height=10, corner_radius=5,
+                         fg_color=graficos.COLORES_ESCENARIO[i]).pack(side="left", padx=(0, 8))
+            nombre = ctk.CTkLabel(cabecera, text="—", font=fuente(13, "bold"), text_color=C["texto"], height=18)
+            nombre.pack(side="left")
+            valor = ctk.CTkLabel(tarjeta, text="—", font=fuente(22, "bold"), text_color=C["texto"], height=30,
+                                 anchor="w")
+            valor.grid(row=1, column=0, sticky="ew", padx=16, pady=(4, 0))
+            detalle = ctk.CTkLabel(tarjeta, text=" ", font=fuente(11), text_color=C["texto2"], anchor="w",
+                                   justify="left")
+            detalle.grid(row=2, column=0, sticky="ew", padx=16)
+            diferencia = ctk.CTkLabel(tarjeta, text=" ", font=fuente(11, "bold"), text_color=C["texto3"],
+                                      anchor="w", justify="left")
+            diferencia.grid(row=3, column=0, sticky="ew", padx=16, pady=(2, 12))
+            self.tarjetas_esc.append((nombre, valor, detalle, diferencia))
+            tarjeta.bind("<Configure>", lambda e, labs=(detalle, diferencia): [
+                l.configure(wraplength=max(120, e.width - 36)) for l in labs])
+
+        self.lectura_esc = ctk.CTkLabel(pagina, text=" ", font=fuente(12), text_color=C["texto2"], anchor="w",
+                                        justify="left")
+        self.lectura_esc.grid(row=2, column=0, sticky="ew", pady=(10, 2))
+        pagina.bind("<Configure>", lambda e: self.lectura_esc.configure(wraplength=max(300, e.width - 60)), add="+")
+
+        # Gráfico 5
+        tarjeta = Tarjeta(pagina)
+        tarjeta.grid(row=3, column=0, sticky="nsew", pady=(6, 12))
+        ctk.CTkLabel(tarjeta, text="Gráfico 5 · Comparación de escenarios (media de las jornadas)",
+                     font=fuente(13, "bold"), text_color=C["texto"]).pack(anchor="w", padx=16, pady=(12, 0))
+        self.figura_esc = graficos.nueva_figura()
+        self.lienzo_esc = graficos.LienzoSuave(self.figura_esc, master=tarjeta)
+        self.lienzo_esc.get_tk_widget().configure(background=C["tarjeta"], highlightthickness=0,
+                                                  width=300, height=180)
+        self.lienzo_esc.get_tk_widget().pack(fill="both", expand=True, padx=10, pady=(4, 10))
+
+        # Tabla comparativa
+        tabla = Tarjeta(pagina)
+        tabla.grid(row=4, column=0, sticky="nsew")
+        tabla.grid_columnconfigure(0, weight=1)
+        tabla.grid_rowconfigure(1, weight=1)
+        cabecera = ctk.CTkFrame(tabla, fg_color="transparent")
+        cabecera.grid(row=0, column=0, columnspan=2, sticky="ew", padx=16, pady=(12, 4))
+        ctk.CTkLabel(cabecera, text="Comparación · Δ = diferencia contra la situación actual (pp = puntos porcentuales · * = significativa, IC 95 %)",
+                     font=fuente(13, "bold"), text_color=C["texto"]).pack(side="left")
+        self.boton_csv_esc = boton_secundario(cabecera, "⤓  Exportar CSV…", self._exportar_escenarios)
+        self.boton_csv_esc.pack(side="right")
+        self.tabla_esc = ttk.Treeview(tabla, show="headings", style=self.estilo_tabla, height=6)
+        self.tabla_esc.tag_configure("probabilidad", background=C["acento_suave"])
+        self.tabla_esc.grid(row=1, column=0, sticky="nsew", padx=(12, 0), pady=(0, 12))
+        barra = ctk.CTkScrollbar(tabla, command=self.tabla_esc.yview)
+        barra.grid(row=1, column=1, sticky="ns", padx=(0, 6), pady=(0, 12))
+        self.tabla_esc.configure(yscrollcommand=barra.set)
+
+    def _correr_escenarios(self):
+        datos = self._datos_validos()
+        if datos is None or self.mc_corriendo:
+            return
+        params, config, reduccion = datos
+        try:
+            escenarios = escenarios_predefinidos(params, reduccion)
+        except ValueError as error:
+            self.mostrar_estado(f"Dato no válido: {error}")
+            return
+        self.mc_corriendo = True
+        botones = self.botones_accion + [self.boton_csv_mc, self.boton_csv_esc]
+        for boton in botones:
+            boton.configure(state="disabled")
+        self.progreso.set(0)
+        self.mostrar_estado(f"Comparando 3 escenarios × {config.n_replicas} jornadas…")
+        inicio = time.time()
+
+        def terminar():
+            self.mc_corriendo = False
+            self.progreso.set(1)
+            for boton in botones:
+                boton.configure(state="normal")
+
+        def al_avanzar(hechas, total):
+            self.progreso.set(hechas / total)
+            self.mostrar_estado(f"Comparando escenarios… {hechas} de {total} jornadas")
+
+        def al_terminar(resultados):
+            terminar()
+            self.ultimos_escenarios = (params, config, resultados)
+            self._mostrar_escenarios(time.time() - inicio)
+
+        def al_fallar(error):
+            terminar()
+            self.mostrar_estado(f"Error al comparar escenarios: {error}")
+
+        TareaEnSegundoPlano(self.root, al_avanzar, al_terminar, al_fallar).iniciar(
+            lambda progreso: montecarlo.comparar_escenarios(escenarios, config, progreso))
+
+    def _mostrar_escenarios(self, segundos):
+        params, config, resultados = self.ultimos_escenarios
+        nombres = list(resultados)
+        base = resultados[nombres[0]]
+        n = config.n_replicas
+        umbral = params.umbral_espera
+        self.subtitulo_esc.configure(
+            text=f"{n} jornadas por escenario · las mismas semillas en los 3 ({config.semilla_base} a "
+                 f"{config.semilla_base + n - 1}) · así la diferencia se debe al cambio, no al azar",
+            text_color=C["texto2"])
+
+        def dif(nombre, clave):
+            return montecarlo.diferencia_pareada(resultados[nombre]["replicas"], base["replicas"], clave)
+
+        for i, (nombre, (lab_nombre, lab_valor, lab_detalle, lab_dif)) in enumerate(zip(nombres, self.tarjetas_esc)):
+            r = resultados[nombre]["resumen"]
+            espera = r["espera_consulta"]["media"]
+            lab_nombre.configure(text=nombre)
+            lab_valor.configure(text=f"{espera:.1f} min de espera",
+                                text_color=C[color_por_nivel(espera, umbral / 2, umbral)])
+            lab_detalle.configure(
+                text=f"Médicos ocupados {porcentaje(r['utilizacion_medicos']['media'])} · "
+                     f"P(espera > {umbral:g} min) {porcentaje(r['espera_mayor_umbral']['media'])}\n"
+                     f"Atendidos {r['atendidos']['media']:.1f} · pendientes al cierre {r['pendientes']['media']:.1f}")
+            if i == 0:
+                lab_dif.configure(text="Base de comparación", text_color=C["texto3"])
+            else:
+                d = dif(nombre, "espera_consulta")
+                texto = (f"{d['media']:+.1f} min vs actual (IC 95 %: {d['ic95_inf']:+.1f} a {d['ic95_sup']:+.1f})"
+                         f" · {'significativa' if d['significativa'] else 'no significativa'}")
+                lab_dif.configure(text=texto, text_color="#248A3D" if d["significativa"] and d["media"] < 0
+                                  else C["texto2"])
+
+        # Lectura automática de los números (la recomendación final la redacta el equipo)
+        partes = []
+        for nombre in nombres[1:]:
+            r = resultados[nombre]["resumen"]
+            partes.append(f"«{nombre}» baja la espera de {base['resumen']['espera_consulta']['media']:.1f} a "
+                          f"{r['espera_consulta']['media']:.1f} min y deja a los médicos ocupados el "
+                          f"{porcentaje(r['utilizacion_medicos']['media'])} del tiempo")
+        self.lectura_esc.configure(text="Lectura: " + "; ".join(partes) + ".")
+
+        graficos.dibujar_escenarios(self.figura_esc, resultados, umbral)
+        self.lienzo_esc.draw_idle()
+
+        # Tabla: media por escenario + diferencia pareada contra el actual
+        cortos = [nombre.split(" (")[0] for nombre in nombres]
+        columnas = ["indicador"] + [f"e{i}" for i in range(len(nombres))] + [f"d{i}" for i in range(1, len(nombres))]
+        self.tabla_esc.configure(columns=columnas)
+        self.tabla_esc.heading("indicador", text="Indicador", anchor="w")
+        self.tabla_esc.column("indicador", width=250, minwidth=180, anchor="w", stretch=True)
+        for i, corto in enumerate(cortos):
+            self.tabla_esc.heading(f"e{i}", text=corto, anchor="e")
+            self.tabla_esc.column(f"e{i}", width=105, minwidth=80, anchor="e", stretch=True)
+        for i in range(1, len(nombres)):
+            self.tabla_esc.heading(f"d{i}", text=f"Δ {cortos[i]}", anchor="e")
+            self.tabla_esc.column(f"d{i}", width=125, minwidth=90, anchor="e", stretch=True)
+        self.tabla_esc.delete(*self.tabla_esc.get_children())
+        for clave in montecarlo.CLAVES_COMPARACION:
+            es_pct = clave.startswith("utilizacion") or clave in INDICADORES_BINARIOS
+            formato = (lambda v: f"{v * 100:.1f} %") if es_pct else (lambda v: f"{v:.2f}")
+            nombre_fila = {"espera_mayor_umbral": f"P(espera prom. consulta > {umbral:g} min)",
+                           "hay_pendientes": "P(quedan pendientes al cierre)"}.get(clave, ETIQUETAS.get(clave, clave))
+            medias = [formato(resultados[nm]["resumen"][clave]["media"]) for nm in nombres]
+            difs = []
+            for nombre in nombres[1:]:
+                d = dif(nombre, clave)
+                signo = "+" if d["media"] > 0 else ""
+                valor = f"{d['media'] * 100:.1f} pp" if es_pct else f"{d['media']:.2f}"
+                difs.append(f"{signo}{valor}{' *' if d['significativa'] else ''}")
+            self.tabla_esc.insert("", "end", values=[nombre_fila] + medias + difs,
+                                  tags=("probabilidad",) if clave in INDICADORES_BINARIOS else ())
+        self.mostrar_estado(f"Escenarios listos: 3 × {n} jornadas en {segundos:.1f} s")
+
+    def _exportar_escenarios(self):
+        if self.ultimos_escenarios is None:
+            self.mostrar_estado("Primero compara los escenarios.")
+            return
+        _, config, resultados = self.ultimos_escenarios
+        ruta = filedialog.asksaveasfilename(
+            title="Exportar comparación de escenarios", defaultextension=".csv", filetypes=[("CSV", "*.csv")],
+            initialfile=f"escenarios_{config.n_replicas}_jornadas.csv")
+        if not ruta:
+            return
+        montecarlo.guardar_comparacion_csv(resultados, ruta)
+        self.mostrar_estado(f"Guardado: {ruta}")
+
+    # ======================================================================= #
+    #  Validación (Prueba 1 exacta + Prueba 2 estadística contra YASAI)
+    # ======================================================================= #
+    def _crear_pagina_validacion(self):
+        pagina, self.subtitulo_val = self._nueva_pagina(
+            "validacion", "Validación",
+            "¿El modelo Python es el mismo que el del Excel con YASAI? (usa los parámetros del Excel)",
+            accion=("▶  Validar contra el Excel", self._correr_validacion))
+        pagina.grid_columnconfigure(0, weight=1)
+        pagina.grid_rowconfigure(2, weight=3, minsize=260)
+        pagina.grid_rowconfigure(3, weight=2, minsize=220)
+
+        # Dos tarjetas de veredicto
+        fila = ctk.CTkFrame(pagina, fg_color="transparent")
+        fila.grid(row=1, column=0, sticky="ew")
+        self.veredictos_val = []
+        for i, (titulo, explicacion) in enumerate((
+                ("Prueba 1 · Misma jornada, mismos tiempos",
+                 "Python recibe los tiempos de la hoja «Jornada Ejemplo» y debe dar las mismas horas e indicadores."),
+                ("Prueba 2 · Muchas jornadas, Python vs YASAI",
+                 "Generadores distintos: se compara la media de cada indicador con una prueba z al 95 %."))):
+            fila.grid_columnconfigure(i, weight=1, uniform="val")
+            tarjeta = Tarjeta(fila)
+            tarjeta.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 6, 0))
+            tarjeta.grid_columnconfigure(1, weight=1)
+            icono = ctk.CTkLabel(tarjeta, text="…", width=44, height=44, corner_radius=22, fg_color=C["control"],
+                                 font=fuente(20, "bold"), text_color=C["texto3"])
+            icono.grid(row=0, column=0, rowspan=3, padx=(16, 12), pady=14)
+            ctk.CTkLabel(tarjeta, text=titulo, font=fuente(12, "bold"), text_color=C["texto2"], anchor="w",
+                         height=16).grid(row=0, column=1, sticky="ew", padx=(0, 16), pady=(14, 0))
+            valor = ctk.CTkLabel(tarjeta, text="—", font=fuente(20, "bold"), text_color=C["texto"], anchor="w",
+                                 height=28)
+            valor.grid(row=1, column=1, sticky="ew", padx=(0, 16))
+            detalle = ctk.CTkLabel(tarjeta, text=explicacion, font=fuente(11), text_color=C["texto2"], anchor="w",
+                                   justify="left")
+            detalle.grid(row=2, column=1, sticky="ew", padx=(0, 16), pady=(0, 14))
+            tarjeta.bind("<Configure>", lambda e, l=detalle: l.configure(wraplength=max(150, e.width - 100)))
+            self.veredictos_val.append((icono, valor, detalle))
+
+        # Fila central: tabla de la Prueba 1 | gráfico de la Prueba 2
+        centro = ctk.CTkFrame(pagina, fg_color="transparent")
+        centro.grid(row=2, column=0, sticky="nsew", pady=(12, 12))
+        centro.grid_columnconfigure(0, weight=2, uniform="centro")
+        centro.grid_columnconfigure(1, weight=3, uniform="centro")
+        centro.grid_rowconfigure(0, weight=1)
+
+        tarjeta = Tarjeta(centro)
+        tarjeta.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        tarjeta.grid_columnconfigure(0, weight=1)
+        tarjeta.grid_rowconfigure(1, weight=1)
+        ctk.CTkLabel(tarjeta, text="Prueba 1 · Indicadores de la jornada de ejemplo", font=fuente(13, "bold"),
+                     text_color=C["texto"]).grid(row=0, column=0, sticky="w", padx=16, pady=(12, 4))
+        self.tabla_val1 = ttk.Treeview(tarjeta, show="headings", style=self.estilo_tabla,
+                                       columns=("indicador", "excel", "python", "ok"), height=8)
+        for col, texto, ancho, ancla in (("indicador", "Indicador", 200, "w"), ("excel", "Excel", 70, "e"),
+                                         ("python", "Python", 70, "e"), ("ok", "", 34, "center")):
+            self.tabla_val1.heading(col, text=texto, anchor=ancla)
+            self.tabla_val1.column(col, width=ancho, minwidth=30, anchor=ancla, stretch=col != "ok")
+        self.tabla_val1.tag_configure("dif", background=C["rojo_suave"])
+        self.tabla_val1.grid(row=1, column=0, sticky="nsew", padx=12, pady=(0, 12))
+
+        tarjeta = Tarjeta(centro)
+        tarjeta.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        ctk.CTkLabel(tarjeta, text="Prueba 2 · ¿Cuánto se separa Python de YASAI? (z por indicador)",
+                     font=fuente(13, "bold"), text_color=C["texto"]).pack(anchor="w", padx=16, pady=(12, 0))
+        self.figura_val = graficos.nueva_figura()
+        self.lienzo_val = graficos.LienzoSuave(self.figura_val, master=tarjeta)
+        self.lienzo_val.get_tk_widget().configure(background=C["tarjeta"], highlightthickness=0,
+                                                  width=300, height=180)
+        self.lienzo_val.get_tk_widget().pack(fill="both", expand=True, padx=10, pady=(4, 10))
+
+        # Tabla completa de la Prueba 2
+        tabla = Tarjeta(pagina)
+        tabla.grid(row=3, column=0, sticky="nsew")
+        tabla.grid_columnconfigure(0, weight=1)
+        tabla.grid_rowconfigure(1, weight=1)
+        cabecera = ctk.CTkFrame(tabla, fg_color="transparent")
+        cabecera.grid(row=0, column=0, columnspan=2, sticky="ew", padx=16, pady=(12, 4))
+        ctk.CTkLabel(cabecera, text="Prueba 2 · Media, P5 y P95: Excel (YASAI) vs Python (SimPy)",
+                     font=fuente(13, "bold"), text_color=C["texto"]).pack(side="left")
+        self.boton_csv_val = boton_secundario(cabecera, "⤓  Exportar CSV…", self._exportar_validacion)
+        self.boton_csv_val.pack(side="right")
+        columnas = (("indicador", "Indicador", 230, "w"), ("m_excel", "Media Excel", 90, "e"),
+                    ("m_python", "Media Python", 95, "e"), ("dif", "Dif. %", 70, "e"), ("z", "z", 60, "e"),
+                    ("p5", "P5 Excel / Python", 130, "e"), ("p95", "P95 Excel / Python", 130, "e"),
+                    ("veredicto", "Veredicto", 100, "center"))
+        self.tabla_val2 = ttk.Treeview(tabla, show="headings", style=self.estilo_tabla,
+                                       columns=[c for c, *_ in columnas], height=6)
+        for col, texto, ancho, ancla in columnas:
+            self.tabla_val2.heading(col, text=texto, anchor=ancla)
+            self.tabla_val2.column(col, width=ancho, minwidth=50, anchor=ancla, stretch=True)
+        self.tabla_val2.tag_configure("Aceptable", background=C["naranja_suave"])
+        self.tabla_val2.tag_configure("Diferente", background=C["rojo_suave"])
+        self.tabla_val2.grid(row=1, column=0, sticky="nsew", padx=(12, 0), pady=(0, 12))
+        barra = ctk.CTkScrollbar(tabla, command=self.tabla_val2.yview)
+        barra.grid(row=1, column=1, sticky="ns", padx=(0, 6), pady=(0, 12))
+        self.tabla_val2.configure(yscrollcommand=barra.set)
+
+    def _correr_validacion(self):
+        if self.mc_corriendo:
+            return
+        try:
+            datos = validacion.cargar_datos_excel()
+        except (OSError, ValueError, KeyError) as error:
+            self.mostrar_estado(f"No se pudo leer «{validacion.NOMBRE_DATOS}»: {error}")
+            return
+        self.mc_corriendo = True
+        botones = self.botones_accion + [self.boton_csv_mc, self.boton_csv_esc, self.boton_csv_val]
+        for boton in botones:
+            boton.configure(state="disabled")
+        self.progreso.set(0)
+        self.mostrar_estado("Validando contra el Excel…")
+        inicio = time.time()
+
+        def terminar():
+            self.mc_corriendo = False
+            self.progreso.set(1)
+            for boton in botones:
+                boton.configure(state="normal")
+
+        def trabajo(progreso):
+            exacta = validacion.validar_jornada_exacta(datos)
+            estadistica = validacion.validar_estadistica(datos, progreso=progreso)
+            return exacta, estadistica
+
+        def al_avanzar(hechas, total):
+            self.progreso.set(hechas / total)
+            self.mostrar_estado(f"Prueba 2: simulando jornadas… {hechas} de {total}")
+
+        def al_terminar(resultado):
+            terminar()
+            self.ultima_validacion = (datos,) + tuple(resultado)
+            self._mostrar_validacion(time.time() - inicio)
+
+        def al_fallar(error):
+            terminar()
+            self.mostrar_estado(f"Error en la validación: {error}")
+
+        TareaEnSegundoPlano(self.root, al_avanzar, al_terminar, al_fallar).iniciar(trabajo)
+
+    def _poner_veredicto(self, indice, ok, valor, detalle):
+        icono, lab_valor, lab_detalle = self.veredictos_val[indice]
+        color = "verde" if ok else "rojo"
+        icono.configure(text="✓" if ok else "!", fg_color=C[color + "_suave"], text_color=C[color])
+        lab_valor.configure(text=valor, text_color=C["texto"])
+        lab_detalle.configure(text=detalle)
+
+    def _mostrar_validacion(self, segundos):
+        datos, exacta, estadistica = self.ultima_validacion
+        yasai = datos["yasai"]
+        self.subtitulo_val.configure(
+            text=f"Datos: {datos.get('origen', validacion.NOMBRE_DATOS)} · YASAI {yasai['muestra']} jornadas "
+                 f"(semilla {yasai['semilla']}) · Python {estadistica['n_python']} jornadas", text_color=C["texto2"])
+
+        # Prueba 1
+        iguales = sum(1 for f in exacta["indicadores"] if f["ok"])
+        total = len(exacta["indicadores"])
+        self._poner_veredicto(
+            0, exacta["ok"],
+            "Coinciden al 100 %" if exacta["ok"] else f"{iguales} de {total} indicadores iguales",
+            f"{exacta['pacientes_python']} de {exacta['pacientes_excel']} pacientes con las mismas horas " +
+            ("(sin ninguna diferencia)" if exacta["max_diferencia_tiempos"] < 1e-9 else
+             f"(diferencia máx. {exacta['max_diferencia_tiempos']:.1e} min)") +
+            f" · {iguales} de {total} indicadores iguales")
+
+        def fmt(clave, v, decimales=3):
+            if clave.startswith("utilizacion") or clave in INDICADORES_BINARIOS:
+                return f"{v * 100:.1f} %"
+            return f"{v:.{decimales}f}"
+
+        def nombre(f):
+            return {"espera_mayor_umbral": "P(espera prom. consulta > umbral)",
+                    "hay_pendientes": "P(quedan pendientes)"}.get(f["clave"], f["etiqueta"])
+
+        self.tabla_val1.delete(*self.tabla_val1.get_children())
+        for f in exacta["indicadores"]:
+            self.tabla_val1.insert("", "end", values=(f["etiqueta"], fmt(f["clave"], f["excel"]),
+                                                      fmt(f["clave"], f["python"]),
+                                                      "✓" if f["ok"] else "✗"),
+                                   tags=() if f["ok"] else ("dif",))
+
+        # Prueba 2
+        filas = estadistica["filas"]
+        comparables = sum(1 for f in filas if f["veredicto"] == "Comparable")
+        aceptables = sum(1 for f in filas if f["veredicto"] == "Aceptable")
+        self._poner_veredicto(
+            1, estadistica["ok"],
+            f"{comparables} de {len(filas)} comparables" + (f" · {aceptables} aceptables" if aceptables else ""),
+            "Ningún indicador es estadísticamente diferente: los dos modelos equivalen."
+            if estadistica["ok"] else "Hay indicadores diferentes (|z| > 3): revisar el modelo.")
+        graficos.dibujar_validacion(self.figura_val, filas)
+        self.lienzo_val.draw_idle()
+        self.tabla_val2.delete(*self.tabla_val2.get_children())
+        for f in filas:
+            self.tabla_val2.insert("", "end", tags=(f["veredicto"],), values=(
+                nombre(f), fmt(f["clave"], f["media_excel"]), fmt(f["clave"], f["media_python"]),
+                f"{f['diferencia_pct']:+.1f} %", f"{f['z']:+.2f}",
+                "—" if f["clave"] in INDICADORES_BINARIOS else
+                f"{fmt(f['clave'], f['p5_excel'], 2)} / {fmt(f['clave'], f['p5_python'], 2)}",
+                "—" if f["clave"] in INDICADORES_BINARIOS else
+                f"{fmt(f['clave'], f['p95_excel'], 2)} / {fmt(f['clave'], f['p95_python'], 2)}",
+                f["veredicto"]))
+        self.mostrar_estado(f"Validación lista en {segundos:.1f} s · Comparable: |z| ≤ 1,96 · "
+                            "Aceptable: |z| ≤ 3 · por azar 1 de cada 20 puede salir del rango")
+
+    def _exportar_validacion(self):
+        if self.ultima_validacion is None:
+            self.mostrar_estado("Primero corre la validación.")
+            return
+        ruta = filedialog.asksaveasfilename(
+            title="Exportar validación", defaultextension=".csv", filetypes=[("CSV", "*.csv")],
+            initialfile="validacion_excel_vs_python.csv")
+        if not ruta:
+            return
+        validacion.guardar_validacion_csv(self.ultima_validacion[2], ruta)
+        self.mostrar_estado(f"Guardado: {ruta}")
 
     # ======================================================================= #
     #  Reacción a cambios de parámetros
@@ -704,6 +1366,13 @@ class AppClinica:
 
     def _al_cambiar_parametros(self):
         """Refresca los chips de la barra superior, la carga teórica y el recorrido del Inicio."""
+        self.desfase_jornada = 0                          # con otros parámetros se vuelve a la semilla base
+        if getattr(self, "ultimos_escenarios", None) is not None:
+            self.subtitulo_esc.configure(text="Cambiaste parámetros: vuelve a comparar para actualizar.",
+                                         text_color=C["naranja"])
+        if getattr(self, "ultimo_mc", None) is not None:
+            self.subtitulo_mc.configure(text="Cambiaste parámetros: vuelve a correr Monte Carlo para actualizar.",
+                                        text_color=C["naranja"])
         try:
             p = leer_parametros(self._valores_actuales())
         except (ValueError, TypeError):
