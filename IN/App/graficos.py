@@ -73,12 +73,30 @@ class LienzoSuave(FigureCanvasTkAgg):
         self.globo = None                  # estilo.Globo de la ventana (lo asigna la app)
         self._animacion = None
         self._piezas = None
+        self.al_clic = None                # función de la app: qué hacer al hacer clic (ver activar_clic)
+        self._cursor = ""
         self.mpl_connect("motion_notify_event", self._al_mover)
+        self.mpl_connect("button_press_event", self._al_presionar)
         self.mpl_connect("figure_leave_event", lambda _e: self._ocultar_globo())
 
     def _ocultar_globo(self):
         if self.globo is not None:
             self.globo.ocultar()
+        self._poner_cursor("")
+
+    def _poner_cursor(self, cursor):
+        if cursor != self._cursor:                       # "hand2" = manito: se puede hacer clic
+            self._cursor = cursor
+            self.get_tk_widget().configure(cursor=cursor)
+
+    def _al_presionar(self, evento):
+        datos = getattr(self.figure, "_clic", None)
+        if self.al_clic is None or not datos or evento.inaxes is not datos[0] or evento.xdata is None:
+            return
+        elegido = datos[1](evento.xdata, evento.ydata)
+        if elegido is not None:
+            self._ocultar_globo()
+            self.al_clic(elegido)
 
     def _al_mover(self, evento):
         datos = getattr(self.figure, "_hover", None)
@@ -89,6 +107,9 @@ class LienzoSuave(FigureCanvasTkAgg):
         if contenido is None:
             self._ocultar_globo()
             return
+        clic = getattr(self.figure, "_clic", None)
+        self._poner_cursor("hand2" if clic and self.al_clic and clic[1](evento.xdata, evento.ydata) is not None
+                           else "")
         widget = self.get_tk_widget()
         tk_evento = getattr(evento, "guiEvent", None)
         if tk_evento is not None and hasattr(tk_evento, "x_root"):
@@ -108,7 +129,7 @@ class LienzoSuave(FigureCanvasTkAgg):
         Técnica "blitting": se pinta UNA vez el fondo (ejes, cuadrícula, rótulos) y en cada cuadro
         solo se dibujan encima las piezas que van apareciendo. Cada pieza puede marcarse con
         `artista._anim`: "crecer" (un bloque se estira de izquierda a derecha cuando le llega su
-        turno), "barrer" (una línea se revela de izquierda a derecha), "aparecer" (se aclara al final)
+        turno), "subir" (una barra vertical crece desde abajo, también por turno), "barrer" (una línea se revela de izquierda a derecha), "aparecer" (se aclara al final)
         o "fondo" (no se anima). Sin marca: bloques -> crecer, líneas -> barrer, textos -> aparecer.
         """
         from matplotlib.text import Text
@@ -135,8 +156,9 @@ class LienzoSuave(FigureCanvasTkAgg):
                 if tipo == "fondo":
                     continue
                 pieza = {"art": art, "ax": ax, "tipo": tipo, "alfa": art.get_alpha()}
-                if tipo == "crecer":
+                if tipo in ("crecer", "subir"):
                     pieza["ancho"] = art.get_width()
+                    pieza["alto"] = art.get_height()
                     pieza["inicio"] = 0.6 * min(1.0, max(0.0, (art.get_x() - x0) / rango))
                 elif tipo == "barrer":
                     pieza["caja"] = art.get_clip_box()
@@ -166,11 +188,14 @@ class LienzoSuave(FigureCanvasTkAgg):
             self.restore_region(self._fondo)
             for q in piezas:
                 art, tipo = q["art"], q["tipo"]
-                if tipo == "crecer":
+                if tipo in ("crecer", "subir"):
                     t = (avance - q["inicio"]) / 0.3
                     if t <= 0:
                         continue
-                    art.set_width(q["ancho"] * suave(t))
+                    if tipo == "crecer":
+                        art.set_width(q["ancho"] * suave(t))
+                    else:                                  # barra vertical: sube desde el piso
+                        art.set_height(q["alto"] * suave(t))
                     art.set_alpha((q["alfa"] if q["alfa"] is not None else 1.0) * min(1.0, t * 2.5))
                 elif tipo == "barrer":
                     bbox = q["ax"].bbox
@@ -200,6 +225,8 @@ class LienzoSuave(FigureCanvasTkAgg):
             art.set_animated(False)
             if q["tipo"] == "crecer":
                 art.set_width(q["ancho"])
+            if q["tipo"] == "subir":
+                art.set_height(q["alto"])
             if q["tipo"] == "barrer":
                 art.set_clip_box(q["caja"])
             else:
@@ -241,12 +268,18 @@ def nueva_figura():
 
 
 def activar_hover(fig, ax, funcion):
-    """funcion(x, y) -> (texto, (x, y) donde apuntar) o None. La usa LienzoSuave al mover el mouse."""
+    """funcion(x, y) -> dict para el globo, o None. La usa LienzoSuave al mover el mouse."""
     fig._hover = (ax, funcion)
+
+
+def activar_clic(fig, ax, funcion):
+    """funcion(x, y) -> lo que se le pasa a lienzo.al_clic, o None (clic fuera de algo útil)."""
+    fig._clic = (ax, funcion)
 
 
 def _ejes(fig):
     fig._hover = None
+    fig._clic = None
     fig.clear()
     ax = fig.add_subplot(111)
     ax.set_facecolor(C["tarjeta"])
@@ -606,49 +639,137 @@ def dibujar_colas_vivo(fig, resultado, t):
 # --------------------------------------------------------------------------- #
 #  Gráfico 4: histograma de Monte Carlo
 # --------------------------------------------------------------------------- #
-HISTOGRAMAS = {          # clave -> (título del eje X, es porcentaje, usa el umbral de espera)
-    "espera_consulta": ("Espera promedio para consulta (min)", False, True),
-    "tiempo_sistema": ("Tiempo promedio en el sistema (min)", False, False),
-    "utilizacion_medicos": ("Utilización de los médicos", True, False),
-    "pendientes": ("Pacientes pendientes al cierre", False, False),
-    "atendidos": ("Pacientes atendidos", False, False),
+HISTOGRAMAS = {          # clave -> (qué mide, unidad, es porcentaje, usa el umbral de espera)
+    "espera_consulta": ("Espera promedio por un médico", "min", False, True),
+    "tiempo_sistema": ("Tiempo promedio en la clínica", "min", False, False),
+    "utilizacion_medicos": ("Médicos ocupados", "%", True, False),
+    "pendientes": ("Pacientes que terminaron después del cierre", "pacientes", False, False),
+    "atendidos": ("Pacientes atendidos", "pacientes", False, False),
 }
 
 
+def _ancho_bonito(bruto):
+    """Ancho de barra 'redondo' (0.5, 1, 2, 2.5, 5, 10, 20…) cercano al pedido."""
+    escala = 10 ** math.floor(math.log10(bruto)) if bruto > 0 else 1
+    for m in (1, 2, 2.5, 5, 10):
+        if bruto <= m * escala:
+            return m * escala
+    return 10 * escala
+
+
+def _percentil(ordenados, q):
+    k = (len(ordenados) - 1) * q / 100
+    a, b = int(math.floor(k)), int(math.ceil(k))
+    return ordenados[a] + (ordenados[b] - ordenados[a]) * (k - a)
+
+
 def dibujar_histograma(fig, replicas, clave, params, resumen):
-    """Distribución de un indicador en las N jornadas, con media, P5/P95 y (si aplica) el umbral."""
+    """Gráfico 4: cómo varía un indicador de un día a otro en las N jornadas.
+
+    Franja azul clara = donde cae 9 de cada 10 días (P5–P95); línea negra = promedio;
+    en la espera, la línea roja es la meta y las barras que la pasan van en rojo.
+    Los pocos días extremos (más allá del percentil 99) no se dibujan para no aplastar
+    el gráfico: se avisan con una nota.
+    """
     ax = _ejes(fig)
-    titulo_x, es_porcentaje, con_umbral = HISTOGRAMAS[clave]
-    datos = [r[clave] * (100 if es_porcentaje else 1) for r in replicas]
-    s = {k: v * (100 if es_porcentaje else 1) for k, v in resumen[clave].items() if isinstance(v, float)}
-    enteros = all(float(v).is_integer() for v in datos)
-    if enteros:                                              # conteos: una barra por valor
-        bins = [v - 0.5 for v in range(int(min(datos)), int(max(datos)) + 2)]
-    else:
-        bins = 30
+    titulo, unidad, es_pct, con_umbral = HISTOGRAMAS[clave]
+    escala = 100 if es_pct else 1
+    datos = sorted(r[clave] * escala for r in replicas)
+    por_valor = sorted((r[clave] * escala, i) for i, r in enumerate(replicas))   # (valor, n° de día)
+    n = len(datos)
+    s = {k: resumen[clave][k] * escala for k in ("media", "p5", "p95")}
     umbral = params.umbral_espera if con_umbral else None
-    valores, bordes, barras = ax.hist(datos, bins=bins, color=C["acento"], alpha=0.85, edgecolor=C["tarjeta"],
-                                      linewidth=0.6)
-    if umbral is not None:                                   # las jornadas sobre el umbral, en rojo
-        for barra, izquierda in zip(barras, bordes[:-1]):
-            if izquierda >= umbral:
-                barra.set_facecolor(C["rojo"])
-    tope = max(valores) if len(valores) else 1
-    marcas = [(s["media"], C["texto"], "-", f"Media {s['media']:.1f}"),
-              (s["p5"], C["texto2"], "--", f"P5 {s['p5']:.1f}"),
-              (s["p95"], C["texto2"], "--", f"P95 {s['p95']:.1f}")]
+    enteros = all(float(v).is_integer() for v in datos)
+
+    # Bordes de las barras y tope del eje (los extremos > P99 se resumen en una nota)
+    if enteros:
+        lo, hi = int(datos[0]), int(datos[-1])
+        bordes = [v - 0.5 for v in range(lo, hi + 2)]
+        tope = hi + 0.5
+    else:
+        tope = max(_percentil(datos, 99), s["p95"] * 1.1, (umbral or 0) * 1.15)
+        tope = min(tope, datos[-1])
+        ancho = _ancho_bonito((tope - datos[0]) / 24)
+        inicio = math.floor(datos[0] / ancho) * ancho
+        bordes = [inicio + k * ancho for k in range(int(math.ceil((tope - inicio) / ancho)) + 1)]
+        if bordes[-1] < tope:
+            bordes.append(bordes[-1] + ancho)
+        tope = bordes[-1]
+    fuera = sum(1 for v in datos if v > tope)
+    conteos = [0] * (len(bordes) - 1)
+    for v in datos:
+        if v <= tope:
+            k = min(len(conteos) - 1, max(0, int((v - bordes[0]) // (bordes[1] - bordes[0]))))
+            conteos[k] += 1
+
+    ax.axvspan(s["p5"], s["p95"], color=C["acento"], alpha=0.07, linewidth=0, zorder=0)._anim = "fondo"
+    for k, cuenta in enumerate(conteos):
+        if not cuenta:
+            continue
+        izq, der = bordes[k], bordes[k + 1]
+        sobre = umbral is not None and izq >= umbral - 1e-9
+        barra = ax.bar(izq, cuenta, width=(der - izq) * 0.9, align="edge",
+                       color=C["rojo"] if sobre else C["acento"], alpha=0.9, zorder=2)[0]
+        barra._anim = "subir"
+    alto = max(conteos) if conteos else 1
+    alto_px = fig.get_size_inches()[1] * fig.dpi * 0.8      # ~alto del área de dibujo
+    ax.set_ylim(0, alto * 1.06 / max(0.45, 1 - 38 / max(alto_px, 1)))   # ~38 px arriba para los rótulos
+    ax.set_xlim(bordes[0] - (bordes[1] - bordes[0]) * 0.5, tope + (bordes[1] - bordes[0]) * 0.5)
+
+    def rotulo(x, texto, color, ha="left"):
+        ax.annotate(texto, (x, 1), xycoords=("data", "axes fraction"), xytext=(4 if ha == "left" else -4, -2),
+                    textcoords="offset points", ha=ha, va="top", fontsize=FUENTE - 1, color=color,
+                    fontweight="bold")
+
+    fmt = (lambda v: f"{v:.0f}%") if es_pct else (lambda v: f"{v:.0f}") if enteros else (lambda v: f"{v:.1f}")
+    ax.axvline(s["media"], color=C["texto"], linewidth=1.3, zorder=3)
+    media = f"{s['media']:.1f}" if enteros else fmt(s["media"])
+    rotulo(s["media"], f"promedio {media}", C["texto"],
+           ha="right" if umbral is not None and s["media"] < umbral else "left")
+    ax.annotate(f"9 de cada 10 días: {fmt(s['p5'])} a {fmt(s['p95'])}", (0.0, 1), xycoords="axes fraction",
+                xytext=(4, -16), textcoords="offset points", ha="left", va="top", fontsize=FUENTE - 1,
+                color=C["acento"])
     if umbral is not None:
-        marcas.append((umbral, C["rojo"], ":", f"Umbral {umbral:g}"))
-    for x, color, estilo, texto in marcas:
-        ax.axvline(x, color=color, linestyle=estilo, linewidth=1.4, label=texto)
-    if umbral is not None:
-        mayor = sum(1 for v in datos if v > umbral) / len(datos)
-        ax.text(0.98, 0.95, f"{mayor:.1%} de las jornadas\nsupera {umbral:g} min", transform=ax.transAxes,
-                ha="right", va="top", fontsize=FUENTE, color=C["rojo"], fontweight="bold")
-    ax.set_ylim(0, tope * 1.18)
-    ax.set_xlabel(titulo_x + (" (%)" if es_porcentaje else ""))
-    ax.set_ylabel("Jornadas")
-    ax.legend(loc="upper left", fontsize=FUENTE - 1, ncols=2 if umbral is not None else 1)
+        ax.axvline(umbral, color=C["rojo"], linestyle=(0, (3, 3)), linewidth=1.2, zorder=3)
+        mayor = sum(1 for v in datos if v > umbral) / n
+        rotulo(umbral, f"meta {umbral:g} min · la pasa el {mayor:.1%} de los días", C["rojo"])
+    if fuera:
+        ax.annotate(f"y {fuera} día{'s' if fuera != 1 else ''} más, con más de {tope:.0f}", (1, 0.55),
+                    xycoords="axes fraction", ha="right", va="center", fontsize=FUENTE - 1, color=C["texto2"])
+    ax.set_xlabel(f"{titulo} en el día" + ("" if enteros else f" ({unidad})"), fontsize=FUENTE - 1)
+    ax.set_ylabel("días", fontsize=FUENTE - 1)
+    ax.grid(axis="x", visible=False)
+
+    def hover(x, _y):
+        for k, cuenta in enumerate(conteos):
+            if bordes[k] <= x < bordes[k + 1] and cuenta:
+                if enteros:
+                    centro = int(round((bordes[k] + bordes[k + 1]) / 2))
+                    encabezado = f"{centro} {unidad}" if unidad != "pacientes" else \
+                        f"{centro} paciente{'s' if centro != 1 else ''}"
+                else:
+                    encabezado = f"Entre {fmt(bordes[k])} y {fmt(bordes[k + 1])}" + ("" if es_pct else f" {unidad}")
+                acumulado = sum(1 for v in datos if v < bordes[k + 1]) / n
+                sobre = umbral is not None and bordes[k] >= umbral - 1e-9
+                return {"encabezado": f"{titulo.upper()}", "valor": encabezado,
+                        "color": C["rojo"] if sobre else C["acento"],
+                        "filas": [("Días", f"{cuenta} de {n}"), ("Porcentaje", f"{cuenta / n:.1%}"),
+                                  ("Días con menos que esto", f"{acumulado:.0%}")],
+                        "nota": ("Por encima de la meta. " if sobre else "") + "Clic: ver uno de estos días en vivo",
+                        "color_nota": "rojo" if sobre else "acento"}
+        return None
+
+    def clic(x, _y):
+        """El día 'del medio' de la barra (su mediana): un ejemplo típico de esos días."""
+        for k, cuenta in enumerate(conteos):
+            if bordes[k] <= x < bordes[k + 1] and cuenta:
+                ultimo = k == len(conteos) - 1
+                dias = [i for v, i in por_valor if bordes[k] <= v < bordes[k + 1] or (ultimo and v == bordes[k + 1])]
+                return dias[len(dias) // 2] if dias else None
+        return None
+
+    activar_hover(fig, ax, hover)
+    activar_clic(fig, ax, clic)
 
 
 # --------------------------------------------------------------------------- #

@@ -161,3 +161,42 @@ def ventana_pico(resultado, ancho=60, paso=15):
     if k_mejor is None or mejor < 0.25:
         return None
     return inicios[k_mejor], inicios[k_mejor] + ancho
+
+
+# --------------------------------------------------------------------------- #
+#  Monte Carlo: lectura de MUCHAS jornadas (el "día típico" y qué tan seguido falla)
+# --------------------------------------------------------------------------- #
+def frecuencia_dias(p):
+    """0.075 -> '1 de cada 13 días'; 0.92 -> '92 de cada 100 días'; 0 -> 'ningún día'."""
+    if p <= 0:
+        return "ningún día"
+    if p >= 0.995:
+        return "todos los días"
+    if p <= 0.5:
+        return f"1 de cada {round(1 / p)} días"
+    return f"{round(p * 100)} de cada 100 días"
+
+
+def veredicto_montecarlo(resumen, params):
+    """(color, frase) sobre N jornadas: ¿la capacidad alcanza en un día típico y en los días malos?"""
+    umbral = params.umbral_espera
+    espera = resumen["espera_consulta"]["media"]
+    p_mala = resumen["espera_mayor_umbral"]["media"]
+    u = resumen["utilizacion_medicos"]["media"]
+    if espera > umbral:
+        color, frase = "rojo", (f"Faltan médicos: en un día típico la espera ({espera:.1f} min) ya supera "
+                                f"los {umbral:g} min.")
+    elif p_mala >= 0.15:
+        color, frase = "rojo", (f"La espera suele estar bien ({espera:.1f} min), pero {frecuencia_dias(p_mala)} "
+                                f"se pasa de {umbral:g} min: demasiado seguido.")
+    elif p_mala >= 0.03:
+        color, frase = "naranja", (f"En un día típico la espera es de {espera:.1f} min, pero "
+                                   f"{frecuencia_dias(p_mala)} se pasa de {umbral:g} min.")
+    elif u < OCIOSO:
+        color, frase = "naranja", (f"Sobran médicos: la espera casi no existe ({espera:.1f} min), pero están "
+                                   f"ocupados solo el {u:.0%} del horario.")
+    else:
+        color, frase = "verde", (f"La capacidad alcanza: {espera:.1f} min de espera y casi nunca se pasa de "
+                                 f"{umbral:g} min ({frecuencia_dias(p_mala)}).")
+    frase += f" Los médicos están ocupados el {u:.0%} del horario en promedio."
+    return color, frase

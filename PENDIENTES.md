@@ -69,6 +69,17 @@ Marca con `[x]` lo que se vaya cerrando.
 - [x] 19v. Franja con los demás indicadores del enunciado (recibidos, espera en recepción, tiempo en la
       clínica, cola máxima, pendientes/sin iniciar) con globo explicativo; hover de colas en personas
       enteras; selector y Exportar en la línea del título para dar más alto a los gráficos
+- [x] 19w. Monte Carlo como el resumen: veredicto ("1 de cada 13 días se pasa de 20 min"), 4 tarjetas con ⓘ,
+      pestañas Análisis / Estadísticas, histograma con franja "9 de cada 10 días", promedio, meta,
+      días extremos resumidos, hover por barra y barras que suben; tabla sin datos sin sentido en las
+      probabilidades
+- [x] 19w2. Botón «Otra muestra» en Monte Carlo: las N semillas siguientes y comparación con la muestra
+      anterior en el pie; «Correr» vuelve a la muestra oficial (reproducible)
+- [x] 19w3. Clic en una barra del histograma: abre el día «del medio» de esa barra en vivo y en el resumen
+      (la réplica i usa la semilla base + i); manito al pasar el mouse
+- [ ] 19x. Escenarios y Validación con el mismo estilo (veredicto, hover, animación, menos jerga)
+- [ ] 19y. Primera visita a Escenarios/Validación: ~0,5–1 s bloqueado al dibujar (constrained_layout de 4
+      paneles + scrollbar); revisar al rediseñar esos módulos
 - [ ] 19j. (Opcional) Zoom con la rueda del mouse y arrastrar para mover la vista (útil con 6+ médicos)
 
 ## Fase B (continuación) — Dashboard y análisis
