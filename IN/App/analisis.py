@@ -1,5 +1,5 @@
 """
-Lectura automática de UNA jornada: convierte los números en frases para el gerente.
+Lectura automática de UNA jornada: convierte los números en lo que el gerente necesita saber.
 
 No tiene nada de interfaz (igual que un "service" en Spring): la app solo muestra
 lo que estas funciones devuelven. Todas reciben el ResultadoJornada de modelo.py y
@@ -8,6 +8,14 @@ el diccionario de calcular_indicadores().
 
 SATURACION = 0.85        # utilización a partir de la cual el recurso se considera sobrecargado
 OCIOSO = 0.50            # utilización por debajo de la cual hay capacidad de sobra
+HORA_APERTURA = 8        # la jornada empieza a las 08:00
+VARIACION_DEMANDA = 0.12 # ±12 % de pacientes respecto a lo esperado = día cargado / tranquilo
+
+
+def hora(minuto):
+    """Minuto de la jornada -> 'HH:MM' (la clínica abre a las 08:00)."""
+    total = HORA_APERTURA * 60 + int(round(minuto))
+    return f"{(total // 60) % 24:02d}:{total % 60:02d}"
 
 
 def estado_paciente(paciente, duracion):
@@ -19,103 +27,137 @@ def estado_paciente(paciente, duracion):
     return "Atendido", ""
 
 
-def _nivel_utilizacion(u):
+def nivel_utilizacion(u):
+    """Color según la carga: rojo = sobrecarga, naranja = ocioso, verde = equilibrado."""
     if u >= SATURACION:
-        return "rojo", "muy cargados"
+        return "rojo"
     if u < OCIOSO:
-        return "naranja", "con bastante tiempo libre"
-    return "verde", "con una carga equilibrada"
+        return "naranja"
+    return "verde"
 
 
-def pico_cola(resultado, indice):
-    """(máximo, minuto en que se alcanza por primera vez) de la cola de admisión (3) o consulta (4)."""
-    maximo, minuto = 0, 0.0
-    for fila in resultado.serie_colas:
-        if fila[indice] > maximo:
-            maximo, minuto = fila[indice], fila[0]
-    return maximo, minuto
+def minutos_libres(resultado, ind):
+    """Minutos del horario en que el personal estuvo sin atender a nadie (sumando a todos).
 
-
-def lectura_jornada(resultado, ind):
-    """Cuatro ideas clave: [(color, título, texto), ...]."""
+    Devuelve {"medicos": ..., "recepcion": ...}. Es tiempo pagado que no se usó: si sube
+    mucho al contratar a alguien más, esa persona no se aprovecha.
+    """
     p = resultado.params
-    horas = p.duracion / 60
-    esperado = 60 / p.media_entre_llegadas
-    por_hora = ind["recibidos"] / horas if horas else 0
-    umbral = p.umbral_espera
-    pacientes = resultado.pacientes
-    largos = sum(1 for x in pacientes if x.espera_consulta > umbral)
-    u = ind["utilizacion_medicos"]
-    color_u, texto_u = _nivel_utilizacion(u)
-
-    # 1) Demanda
-    diferencia = por_hora - esperado
-    if abs(diferencia) < 0.5:
-        comparacion = "lo normal"
-    elif diferencia > 0:
-        comparacion = "un día más cargado de lo normal"
-    else:
-        comparacion = "un día más tranquilo de lo normal"
-    demanda = ("acento", "Demanda",
-               f"Llegaron {ind['recibidos']} pacientes ({por_hora:.1f} por hora; se esperan {esperado:.1f}): "
-               f"{comparacion}.")
-
-    # 2) Cuello de botella: la etapa con más espera
-    adm, con = ind["espera_admision"], ind["espera_consulta"]
-    if con >= adm:
-        veces = f"{con / adm:.0f} veces" if adm > 0.05 else "mucho"
-        cuello = (color_u, "Cuello de botella: la consulta",
-                  f"Se espera {con:.1f} min por un médico ({veces} más que en admisión, {adm:.1f} min). "
-                  f"Los médicos estuvieron ocupados el {u:.0%} del horario: {texto_u}.")
-    else:
-        cuello = ("naranja", "Cuello de botella: la admisión",
-                  f"Se espera {adm:.1f} min en ventanilla y {con:.1f} min por un médico. "
-                  f"Conviene revisar la ventanilla antes que los médicos.")
-
-    # 3) Riesgo: pacientes que superan el umbral
-    if largos == 0:
-        riesgo = ("verde", f"Nadie esperó más de {umbral:g} min",
-                  f"Todos los pacientes empezaron su consulta en menos de {umbral:g} min. "
-                  f"La espera promedio ({con:.1f} min) está bajo el umbral.")
-    else:
-        color = "rojo" if con > umbral else "naranja"
-        riesgo = (color, f"{largos} de {len(pacientes)} esperaron más de {umbral:g} min",
-                  f"La espera promedio es {con:.1f} min ({'sobre' if con > umbral else 'bajo'} el umbral), "
-                  f"pero {largos / len(pacientes):.0%} de los pacientes la superó en las horas pico.")
-
-    # 4) Cierre
-    pend, sin_iniciar = ind["pendientes"], ind["sin_iniciar_al_cierre"]
-    if pend == 0:
-        cierre = ("verde", "Cierre a tiempo", "Todos terminaron su atención antes de la hora de cierre.")
-    else:
-        extra = resultado.fin_simulacion - p.duracion
-        cierre = ("rojo" if sin_iniciar else "naranja", f"{pend} pendiente(s) al cierre",
-                  f"{pend - sin_iniciar} ya estaban en consulta y {sin_iniciar} aún en cola. "
-                  f"El último paciente salió {extra:.0f} min después del cierre.")
-    return [demanda, cuello, riesgo, cierre]
+    return {"medicos": (1 - ind["utilizacion_medicos"]) * p.n_medicos * p.duracion,
+            "recepcion": (1 - ind["utilizacion_admision"]) * p.n_ventanillas * p.duracion}
 
 
-def conclusion_colas(resultado):
-    max_adm, _ = pico_cola(resultado, 3)
-    max_con, minuto = pico_cola(resultado, 4)
-    if max_con == 0 and max_adm == 0:
-        return "Nunca se formó cola: los recursos sobran para esta demanda."
-    hora = f"{int(minuto // 60) + 8:02d}:{int(minuto % 60):02d}"          # la jornada empieza a las 08:00
-    return (f"La cola de consulta llegó a {max_con} paciente(s) en el minuto {minuto:.0f} (≈ {hora} h); "
-            f"la de admisión, a {max_adm}.")
+def texto_duracion(minutos):
+    """95 -> '1 h 35'; 40 -> '40 min'."""
+    minutos = int(round(minutos))
+    return f"{minutos // 60} h {minutos % 60:02d}" if minutos >= 60 else f"{minutos} min"
 
 
-def conclusion_esperas(resultado, ind):
+def veredicto(resultado, ind):
+    """(color, frase) que resume la jornada respondiendo: ¿alcanzan los médicos?"""
     umbral = resultado.params.umbral_espera
-    adm, con = ind["espera_admision"], ind["espera_consulta"]
-    largos = sum(1 for x in resultado.pacientes if x.espera_consulta > umbral)
-    etapa = "la consulta" if con >= adm else "la admisión"
-    return (f"Se espera más en {etapa}. {largos} paciente(s) a la derecha de la línea roja "
-            f"(más de {umbral:g} min).")
+    u, u_adm = ind["utilizacion_medicos"], ind["utilizacion_admision"]
+    espera = ind["espera_consulta"]
+    if espera > umbral:
+        color, frase = "rojo", (f"Faltan médicos: la espera promedio ({espera:.1f} min) supera "
+                                f"los {umbral:g} min.")
+    elif u >= SATURACION:
+        color, frase = "naranja", f"Los médicos están al límite ({u:.0%} del horario ocupados)."
+    elif u < OCIOSO:
+        color, frase = "naranja", (f"Sobran médicos: están ocupados solo el {u:.0%} del horario "
+                                   f"(se paga tiempo sin atender).")
+    else:
+        color, frase = "verde", (f"Capacidad equilibrada: {espera:.1f} min de espera y médicos "
+                                 f"ocupados el {u:.0%}.")
+    if u_adm >= SATURACION:
+        frase += " La recepción también está saturada."
+    elif u_adm < OCIOSO:
+        frase += " La recepción tiene tiempo de sobra."
+    contexto = contexto_demanda(resultado, ind)
+    if contexto:
+        frase += " " + contexto
+    return color, frase
 
 
-def conclusion_utilizacion(ind):
-    u = ind["utilizacion_medicos"]
-    _, texto = _nivel_utilizacion(u)
-    return (f"Médicos ocupados el {u:.0%} del horario ({texto}); la ventanilla, el "
-            f"{ind['utilizacion_admision']:.0%}.")
+def contexto_demanda(resultado, ind):
+    """Avisa si el día tuvo bastante más (o menos) pacientes de lo normal.
+
+    Una sola jornada no representa un día típico: la decisión se toma con Monte Carlo.
+    """
+    p = resultado.params
+    usual = p.duracion / p.media_entre_llegadas            # llegadas esperadas (480 / 12 = 40)
+    llegaron = ind["recibidos"]
+    if llegaron >= usual * (1 + VARIACION_DEMANDA):
+        return f"Ojo: fue un día más cargado de lo normal ({llegaron} pacientes; lo usual, {usual:.0f})."
+    if llegaron <= usual * (1 - VARIACION_DEMANDA):
+        return f"Ojo: fue un día más tranquilo de lo normal ({llegaron} pacientes; lo usual, {usual:.0f})."
+    return ""
+
+
+def colas_promedio(resultado, paso=15):
+    """Cola promedio (ponderada por tiempo) en bloques de `paso` minutos.
+
+    Devuelve (inicios, admision, consulta). Suaviza los escalones minuto a minuto
+    para ver la tendencia del día.
+    """
+    serie = resultado.serie_colas
+    fin = max(resultado.fin_simulacion, resultado.params.duracion)
+    n = int(fin // paso) + 1
+    area_adm, area_con = [0.0] * n, [0.0] * n
+    # Estado por tramos: (desde, hasta, cola_adm, cola_con)
+    tramos, t_prev, adm, con = [], 0.0, 0, 0
+    for fila in serie:
+        if fila[0] > t_prev:
+            tramos.append((t_prev, fila[0], adm, con))
+        t_prev, adm, con = fila[0], fila[3], fila[4]
+    if fin > t_prev:
+        tramos.append((t_prev, fin, adm, con))
+    for a, b, qa, qc in tramos:
+        k = int(a // paso)
+        while a < b and k < n:
+            corte = min(b, (k + 1) * paso)
+            area_adm[k] += qa * (corte - a)
+            area_con[k] += qc * (corte - a)
+            a, k = corte, k + 1
+    inicios = [k * paso for k in range(n)]
+    return inicios, [x / paso for x in area_adm], [x / paso for x in area_con]
+
+
+def colas_maximas(resultado, paso=15):
+    """Cola MÁXIMA (en personas, número entero) dentro de cada bloque de `paso` minutos.
+
+    Devuelve (admision, consulta). Complementa a colas_promedio(): el promedio dibuja la
+    tendencia, el máximo dice "hubo hasta N personas esperando" (lo que entiende el gerente).
+    """
+    fin = max(resultado.fin_simulacion, resultado.params.duracion)
+    n = int(fin // paso) + 1
+    max_adm, max_con = [0] * n, [0] * n
+    t_prev, adm, con = 0.0, 0, 0
+    tramos = []
+    for fila in resultado.serie_colas:
+        if fila[0] > t_prev:
+            tramos.append((t_prev, fila[0], adm, con))
+        t_prev, adm, con = fila[0], fila[3], fila[4]
+    if fin > t_prev:
+        tramos.append((t_prev, fin, adm, con))
+    for a, b, qa, qc in tramos:
+        for k in range(int(a // paso), min(n - 1, int((b - 1e-9) // paso)) + 1):
+            max_adm[k] = max(max_adm[k], qa)
+            max_con[k] = max(max_con[k], qc)
+    return max_adm, max_con
+
+
+def ventana_pico(resultado, ancho=60, paso=15):
+    """(inicio, fin) de la hora con más cola para consulta, o None si nunca hubo cola."""
+    inicios, _, con = colas_promedio(resultado, paso)
+    bloques = max(1, ancho // paso)
+    mejor, k_mejor = 0.0, None
+    for k in range(0, len(con) - bloques + 1):
+        if inicios[k] >= resultado.params.duracion:
+            break
+        promedio = sum(con[k:k + bloques]) / bloques
+        if promedio > mejor + 1e-9:
+            mejor, k_mejor = promedio, k
+    if k_mejor is None or mejor < 0.25:
+        return None
+    return inicios[k_mejor], inicios[k_mejor] + ancho

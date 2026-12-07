@@ -40,9 +40,19 @@ C = {
 SUAVE = {"verde": "verde_suave", "naranja": "naranja_suave", "rojo": "rojo_suave", "acento": "acento_suave"}
 
 
+_FUENTES = {}
+
+
 def fuente(tamano=13, peso="normal"):
-    """Fuente del sistema (SF en Mac) con otro tamaño. Debe llamarse con la ventana ya creada."""
-    return ctk.CTkFont(size=tamano, weight=peso)
+    """Fuente del sistema (SF en Mac) con otro tamaño. Debe llamarse con la ventana ya creada.
+
+    Se reutiliza la misma fuente para el mismo tamaño y peso: crear una CTkFont nueva cuesta
+    ~10 ms, y la barra lateral cambia la de 6 botones en cada clic.
+    """
+    clave = (tamano, peso)
+    if clave not in _FUENTES:
+        _FUENTES[clave] = ctk.CTkFont(size=tamano, weight=peso)
+    return _FUENTES[clave]
 
 
 def color_por_nivel(valor, amarillo, rojo):
@@ -89,6 +99,218 @@ class TarjetaIndicador(Tarjeta):
         self.valor.configure(text=valor, text_color=C[color] if color in ("naranja", "rojo") else C["texto"])
         self.punto.configure(fg_color=C[color] if color else C["texto3"])
         self.detalle.configure(text=detalle or " ")
+
+
+class FranjaIndicadores(Tarjeta):
+    """Una sola tarjeta baja con varios indicadores en columnas separadas por una línea fina.
+
+    columnas = [(clave, titulo), ...]; luego franja.mostrar(clave, valor, detalle, color).
+    Ocupa menos alto que una fila de tarjetas sueltas (deja espacio a los gráficos).
+    """
+
+    def __init__(self, master, columnas):
+        super().__init__(master)
+        self.celdas = {}
+        for i, (clave, titulo) in enumerate(columnas):
+            self.grid_columnconfigure(2 * i, weight=1, uniform="celda")
+            if i:
+                ctk.CTkFrame(self, width=1, height=1, fg_color=C["borde"], corner_radius=0).grid(
+                    row=0, column=2 * i - 1, sticky="ns", pady=12)
+            celda = ctk.CTkFrame(self, fg_color="transparent", width=1, height=1)
+            celda.grid(row=0, column=2 * i, sticky="nsew", padx=14, pady=(8, 9))
+            ctk.CTkLabel(celda, text=titulo, font=fuente(11), text_color=C["texto2"], height=15,
+                         anchor="w").pack(fill="x")
+            valor = ctk.CTkLabel(celda, text="—", font=fuente(17, "bold"), text_color=C["texto"], height=24,
+                                 anchor="w")
+            valor.pack(fill="x")
+            detalle = ctk.CTkLabel(celda, text=" ", font=fuente(10), text_color=C["texto3"], height=13, anchor="w")
+            detalle.pack(fill="x")
+            self.celdas[clave] = (celda, valor, detalle)
+
+    def mostrar(self, clave, valor, detalle="", color=None):
+        _celda, etiqueta, linea = self.celdas[clave]
+        etiqueta.configure(text=valor, text_color=C[color] if color in ("naranja", "rojo") else C["texto"])
+        linea.configure(text=detalle or " ")
+
+
+class BotonAyuda(ctk.CTkButton):
+    """Botón ⓘ que muestra u oculta una explicación corta (la ayuda no ocupa espacio hasta que se pide)."""
+
+    def __init__(self, master, al_cambiar):
+        super().__init__(master, text="ⓘ", width=22, height=22, corner_radius=11, font=fuente(13),
+                         fg_color="transparent", hover_color=C["control"], text_color=C["texto3"],
+                         command=self._alternar)
+        self.abierta = False
+        self.al_cambiar = al_cambiar
+
+    def _alternar(self):
+        self.abierta = not self.abierta
+        self.configure(text_color=C["acento"] if self.abierta else C["texto3"])
+        self.al_cambiar(self.abierta)
+
+
+class TarjetaKPI(Tarjeta):
+    """Indicador grande con su explicación escondida detrás de un ⓘ."""
+
+    def __init__(self, master, titulo, ayuda):
+        super().__init__(master)
+        self.columnconfigure(0, weight=1)
+        fila = ctk.CTkFrame(self, fg_color="transparent")
+        fila.grid(row=0, column=0, sticky="ew", padx=(16, 8), pady=(9, 0))
+        ctk.CTkLabel(fila, text=titulo, font=fuente(12), text_color=C["texto2"], height=20).pack(side="left")
+        BotonAyuda(fila, self._mostrar_ayuda).pack(side="right")
+        self.valor = ctk.CTkLabel(self, text="—", font=fuente(26, "bold"), text_color=C["texto"], height=34)
+        self.valor.grid(row=1, column=0, sticky="w", padx=16)
+        self.detalle = ctk.CTkLabel(self, text=" ", font=fuente(11), text_color=C["texto3"], height=16)
+        self.detalle.grid(row=2, column=0, sticky="w", padx=16, pady=(0, 10))
+        self.ayuda = ctk.CTkLabel(self, text=ayuda, font=fuente(11), text_color=C["texto2"], anchor="w",
+                                  justify="left", fg_color=C["fondo"], corner_radius=8)
+        self.bind("<Configure>", lambda ev: self.ayuda.configure(wraplength=max(120, ev.width - 44)))
+
+    def _mostrar_ayuda(self, abierta):
+        if abierta:
+            self.ayuda.grid(row=3, column=0, sticky="ew", padx=12, pady=(0, 12), ipadx=4, ipady=4)
+        else:
+            self.ayuda.grid_remove()
+
+    def mostrar(self, valor, color_valor=None, detalle="", color_detalle=None):
+        self.valor.configure(text=valor, text_color=C[color_valor] if color_valor else C["texto"])
+        self.detalle.configure(text=detalle or " ", text_color=C[color_detalle] if color_detalle else C["texto3"])
+
+
+def estilo_segmentado():
+    """Selector tipo píldora (estilo macOS): pista gris y la opción activa en blanco."""
+    return dict(fg_color=C["control"], selected_color=C["tarjeta"], selected_hover_color=C["tarjeta"],
+                unselected_color=C["control"], unselected_hover_color=C["control_hover"],
+                text_color=C["texto"], corner_radius=8, border_width=3)
+
+
+class Globo(ctk.CTkFrame):
+    """Globo de información claro y compacto que flota sobre la ventana (hover de gráficos y chips).
+
+    contenido = {"encabezado": "MÉDICO 1 · PACIENTE 27", "valor": "12:40 – 13:01",
+                 "filas": [("Duración", "20 min"), ...], "nota": "texto al pie", "color": "#FF9500",
+                 "color_nota": "naranja" | "rojo" | "verde"}
+    Es hijo de la ventana principal y se ubica con place(): no lo recorta ninguna tarjeta.
+    """
+
+    NOTAS = {"naranja": ("naranja_suave", "#C93400"), "rojo": ("rojo_suave", "#D70015"),
+             "verde": ("verde_suave", "#248A3D"), "acento": ("acento_suave", C["acento"])}
+
+    def __init__(self, root):
+        super().__init__(root, fg_color=C["tarjeta"], corner_radius=10, border_width=1,
+                         border_color="#D1D1D6", bg_color=C["tarjeta"], width=1, height=1)
+        self.root = root
+        cuerpo = ctk.CTkFrame(self, fg_color="transparent", width=1, height=1)
+        cuerpo.pack(fill="both", expand=True, padx=12, pady=(8, 9))
+        arriba = ctk.CTkFrame(cuerpo, fg_color="transparent", width=1, height=1)
+        arriba.pack(fill="x")
+        self.punto = ctk.CTkLabel(arriba, text="●", font=fuente(9), width=10, height=14, text_color=C["acento"])
+        self.punto.pack(side="left", padx=(0, 4))
+        self.encabezado = ctk.CTkLabel(arriba, text="", font=fuente(10, "bold"), text_color=C["texto2"],
+                                       height=14, anchor="w")
+        self.encabezado.pack(side="left")
+        self.valor = ctk.CTkLabel(cuerpo, text="", font=fuente(15, "bold"), text_color=C["texto"], height=22,
+                                  anchor="w")
+        self.valor.pack(fill="x")
+        self.zona_filas = ctk.CTkFrame(cuerpo, fg_color="transparent", width=1, height=1)
+        self.zona_filas.pack(fill="x")
+        self.zona_filas.grid_columnconfigure(1, weight=1)
+        self.nota = ctk.CTkLabel(cuerpo, text="", font=fuente(11, "bold"), height=22, corner_radius=6,
+                                 anchor="w", justify="left", wraplength=210)
+        self._ultimo = None
+        self._dueno = None             # widget sobre el que debe estar el mouse (gráfico o chip)
+        self._vigilando = False
+
+    def mostrar(self, contenido, x_root, y_root, fondo=None, dueno=None):
+        self._dueno = dueno
+        clave = repr(sorted(contenido.items()))
+        if clave != self._ultimo:
+            self._ultimo = clave
+            self.configure(bg_color=fondo or C["tarjeta"])
+            self.punto.configure(text_color=contenido.get("color", C["acento"]))
+            self.encabezado.configure(text=contenido.get("encabezado", ""))
+            self.valor.configure(text=contenido.get("valor", ""))
+            if contenido.get("valor"):
+                self.valor.pack(fill="x", before=self.zona_filas)
+            else:
+                self.valor.pack_forget()
+            for hijo in self.zona_filas.winfo_children():
+                hijo.destroy()
+            for i, (etiqueta, dato) in enumerate(contenido.get("filas", ())):
+                ctk.CTkLabel(self.zona_filas, text=etiqueta, font=fuente(11), text_color=C["texto2"], height=16,
+                             anchor="w").grid(row=i, column=0, sticky="w")
+                ctk.CTkLabel(self.zona_filas, text=dato, font=fuente(11, "bold"), text_color=C["texto"], height=16,
+                             anchor="e").grid(row=i, column=1, sticky="e", padx=(14, 0))
+            if contenido.get("nota"):
+                suave, letra = self.NOTAS.get(contenido.get("color_nota", "naranja"), self.NOTAS["naranja"])
+                self.nota.configure(text=contenido["nota"], fg_color=C[suave], text_color=letra)
+                self.nota.pack(fill="x", pady=(6, 0), ipadx=6)
+            else:
+                self.nota.pack_forget()
+            self.update_idletasks()
+        # Se abre hacia el lado donde hay espacio, siempre separado del cursor
+        ancho, alto = self.winfo_reqwidth(), self.winfo_reqheight()
+        x = x_root - self.root.winfo_rootx()
+        y = y_root - self.root.winfo_rooty()
+        x = x + 16 if x + 16 + ancho < self.root.winfo_width() - 8 else x - 16 - ancho
+        y = y + 16 if y + 16 + alto < self.root.winfo_height() - 8 else y - 16 - alto
+        self.place(x=max(4, x), y=max(4, y))
+        self.lift()
+        if not self._vigilando:
+            self._vigilando = True
+            self.after(120, self._vigilar)
+
+    def _vigilar(self):
+        """Si el mouse ya no está sobre el dueño, se oculta (un <Leave> perdido no lo deja pegado)."""
+        if not self.winfo_ismapped():
+            self._vigilando = False
+            return
+        dueno = self._dueno
+        if dueno is not None:
+            try:
+                px, py = self.winfo_pointerxy()
+                x0, y0 = dueno.winfo_rootx(), dueno.winfo_rooty()
+                dentro = dueno.winfo_ismapped() and x0 <= px < x0 + dueno.winfo_width() and \
+                    y0 <= py < y0 + dueno.winfo_height()
+            except Exception:
+                dentro = False
+            if not dentro:
+                self._vigilando = False
+                self.ocultar()
+                return
+        self.after(120, self._vigilar)
+
+    def ocultar(self):
+        if self.winfo_ismapped():
+            self.place_forget()
+
+
+def con_globo(widget, globo, obtener_contenido, fondo=None):
+    """Muestra el globo al pasar el mouse sobre un widget (p. ej. un chip de la barra superior)."""
+    def entrar(_e):
+        contenido = obtener_contenido()
+        if contenido:
+            # debajo del chip (no encima): si tapara el chip, "robaría" el mouse y quedaría pegado
+            globo.mostrar(contenido, widget.winfo_rootx() - 16, widget.winfo_rooty() + widget.winfo_height() - 10,
+                          fondo, dueno=widget)
+
+    def salir(_e):
+        # Pasar del fondo de la tarjeta a un texto suyo también genera <Leave>: solo se oculta
+        # si el mouse de verdad salió del widget.
+        px, py = widget.winfo_pointerxy()
+        x0, y0 = widget.winfo_rootx(), widget.winfo_rooty()
+        if not (x0 <= px < x0 + widget.winfo_width() and y0 <= py < y0 + widget.winfo_height()):
+            globo.ocultar()
+
+    def enlazar(w):                     # el widget y todo lo que tiene dentro (textos incluidos)
+        w.bind("<Enter>", entrar, add="+")
+        w.bind("<Leave>", salir, add="+")
+        for hijo in w.winfo_children():
+            if not isinstance(hijo, ctk.CTkCanvas):
+                enlazar(hijo)
+
+    enlazar(widget)
 
 
 class Chip(ctk.CTkLabel):
@@ -187,9 +409,9 @@ def estilo_tabla(root):
     s.theme_use("clam")
     s.layout("Clinica.Treeview", [("Clinica.Treeview.treearea", {"sticky": "nswe"})])
     s.configure("Clinica.Treeview", background=C["tarjeta"], fieldbackground=C["tarjeta"],
-                foreground=C["texto"], rowheight=30, borderwidth=0, relief="flat", font=(familia, 12))
+                foreground=C["texto"], rowheight=32, borderwidth=0, relief="flat", font=(familia, 12))
     s.map("Clinica.Treeview", background=[("selected", C["acento_suave"])], foreground=[("selected", C["texto"])])
-    s.configure("Clinica.Treeview.Heading", background=C["tarjeta"], foreground=C["texto2"], relief="flat",
-                borderwidth=0, font=(familia, 11, "bold"), padding=(6, 8))
-    s.map("Clinica.Treeview.Heading", background=[("active", C["fondo"])])
+    s.configure("Clinica.Treeview.Heading", background=C["fondo"], foreground=C["texto2"], relief="flat",
+                borderwidth=0, font=(familia, 11, "bold"), padding=(8, 9))
+    s.map("Clinica.Treeview.Heading", background=[("active", C["control"])])
     return "Clinica.Treeview"

@@ -51,6 +51,24 @@ Marca con `[x]` lo que se vaya cerrando.
 - [x] 19p. Dashboard entendible: pestañas Análisis / Tabla de pacientes, 8 indicadores en una fila,
       "Lectura de la jornada" (demanda, cuello de botella, riesgo, cierre), cada gráfico con pregunta,
       cómo leerlo y conclusión automática (analisis.py); eje X en horas del día
+- [x] 19q. Dashboard simplificado para el gerente: veredicto en una línea, 4 números (atendidos, espera
+      por médico, médicos ocupados, tiempo ocioso), agenda por recurso (gráfico 3: periodos de atención
+      y % por médico y recepción), colas cada 15 min y espera por etapa; explicaciones solo con ⓘ
+- [x] 19r. "Tiempo libre" de médicos y recepción; franja "más pacientes esperando"; hover con el valor
+      en los 3 gráficos (paciente y horario de cada bloque, tramos libres, cola por tramo, espera máxima)
+- [x] 19s. Detalles del resumen: logo e íconos dibujados (iguales en Mac y Windows), botón activo relleno,
+      sin "Grupo 7"; chips con nombre claro y globo explicativo; título "Resumen de la jornada";
+      selector gris con opción blanca; agenda con bloques redondeados y % en píldora; globo oscuro;
+      gráficos que se construyen al entrar (~0,65 s); el pie muestra solo el mensaje de la sección
+- [x] 19t. Animación bloque por bloque con blitting (~2 ms por cuadro, antes ~40); globo claro y compacto;
+      cambio de módulo 60–125 ms → ~40 ms (sin cambiar la fuente de los botones, sin redibujar si el
+      tamaño no cambió); tabla de pacientes en horas, con médico, filtro por estado y filas alternadas
+- [x] 19u. Revisión de analista: cola máxima y tiempo en sistema visibles; aviso de día cargado/tranquilo
+      en el veredicto; chip de ocupación teórica sin verde; "N esperaron más de 20 min"; pendientes =
+      "terminaron después de las 16:00"; % enteros y plurales; el globo se oculta solo al salir el mouse
+- [x] 19v. Franja con los demás indicadores del enunciado (recibidos, espera en recepción, tiempo en la
+      clínica, cola máxima, pendientes/sin iniciar) con globo explicativo; hover de colas en personas
+      enteras; selector y Exportar en la línea del título para dar más alto a los gráficos
 - [ ] 19j. (Opcional) Zoom con la rueda del mouse y arrastrar para mover la vista (útil con 6+ médicos)
 
 ## Fase B (continuación) — Dashboard y análisis

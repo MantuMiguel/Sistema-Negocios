@@ -6,14 +6,17 @@ Así la app solo tiene que llamar a `canvas.draw_idle()` después.
 """
 
 import math
+import time
 
 import matplotlib
 from matplotlib.figure import Figure
+from matplotlib.transforms import Bbox
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.ticker import MaxNLocator, PercentFormatter
 
 from estilo import C
 from vivo import asignar_servidores
+import analisis
 
 FUENTE = 9
 
@@ -66,6 +69,152 @@ class LienzoSuave(FigureCanvasTkAgg):
         super().__init__(figura, master=master)
         self._pendiente = None
         self._evento = None
+        # Globo con el detalle bajo el mouse: cada gráfico registra su función con activar_hover()
+        self.globo = None                  # estilo.Globo de la ventana (lo asigna la app)
+        self._animacion = None
+        self._piezas = None
+        self.mpl_connect("motion_notify_event", self._al_mover)
+        self.mpl_connect("figure_leave_event", lambda _e: self._ocultar_globo())
+
+    def _ocultar_globo(self):
+        if self.globo is not None:
+            self.globo.ocultar()
+
+    def _al_mover(self, evento):
+        datos = getattr(self.figure, "_hover", None)
+        if self.globo is None or not datos or evento.inaxes is not datos[0]:
+            self._ocultar_globo()
+            return
+        contenido = datos[1](evento.xdata, evento.ydata)
+        if contenido is None:
+            self._ocultar_globo()
+            return
+        widget = self.get_tk_widget()
+        tk_evento = getattr(evento, "guiEvent", None)
+        if tk_evento is not None and hasattr(tk_evento, "x_root"):
+            x_root, y_root = tk_evento.x_root, tk_evento.y_root
+        else:                                            # evento simulado (pruebas)
+            escala = widget.winfo_width() / max(1.0, self.figure.bbox.width)
+            x_root = widget.winfo_rootx() + evento.x * escala
+            y_root = widget.winfo_rooty() + widget.winfo_height() - evento.y * escala
+        self.globo.mostrar(contenido, int(x_root), int(y_root), dueno=widget)
+
+    # ------------------------------------------------------------------ #
+    #  Animación de entrada: el gráfico se "construye" de izquierda a derecha
+    # ------------------------------------------------------------------ #
+    def animar(self, duracion=1000):
+        """Construye el gráfico pieza por pieza (≈ 1 s) sin redibujar la figura entera en cada cuadro.
+
+        Técnica "blitting": se pinta UNA vez el fondo (ejes, cuadrícula, rótulos) y en cada cuadro
+        solo se dibujan encima las piezas que van apareciendo. Cada pieza puede marcarse con
+        `artista._anim`: "crecer" (un bloque se estira de izquierda a derecha cuando le llega su
+        turno), "barrer" (una línea se revela de izquierda a derecha), "aparecer" (se aclara al final)
+        o "fondo" (no se anima). Sin marca: bloques -> crecer, líneas -> barrer, textos -> aparecer.
+        """
+        from matplotlib.text import Text
+        self.detener_animacion()
+        figura = self.figure
+        widget = self.get_tk_widget()
+        if not figura.axes or widget.winfo_width() < 60 or widget.winfo_height() < 60:
+            return
+        piezas = []
+        for ax in figura.axes:
+            x0, x1 = sorted(ax.get_xlim())
+            rango = (x1 - x0) or 1.0
+            for art in list(ax.patches) + list(ax.lines) + list(ax.collections) + list(ax.texts):
+                if not art.get_visible():
+                    continue
+                tipo = getattr(art, "_anim", None)
+                if tipo is None:
+                    if isinstance(art, Text):
+                        tipo = "aparecer"
+                    elif hasattr(art, "get_width") and hasattr(art, "get_x"):
+                        tipo = "fondo" if art.get_width() >= 0.9 * rango else "crecer"
+                    else:
+                        tipo = "barrer"
+                if tipo == "fondo":
+                    continue
+                pieza = {"art": art, "ax": ax, "tipo": tipo, "alfa": art.get_alpha()}
+                if tipo == "crecer":
+                    pieza["ancho"] = art.get_width()
+                    pieza["inicio"] = 0.6 * min(1.0, max(0.0, (art.get_x() - x0) / rango))
+                elif tipo == "barrer":
+                    pieza["caja"] = art.get_clip_box()
+                elif isinstance(art, Text) and art.get_bbox_patch() is not None:
+                    pieza["alfa_caja"] = art.get_bbox_patch().get_alpha()
+                art.set_animated(True)                     # el dibujo normal lo salta: queda el fondo
+                piezas.append(pieza)
+        if not piezas:
+            return
+        piezas.sort(key=lambda q: q["art"].get_zorder())
+        self._piezas = piezas
+        self.draw()                                        # fondo sin las piezas (una sola vez)
+        self._fondo = self.copy_from_bbox(figura.bbox)
+        inicio = time.perf_counter()
+        widget = self.get_tk_widget()
+        alto = figura.bbox.height
+
+        def suave(t):
+            t = min(1.0, max(0.0, t))
+            return 1 - (1 - t) ** 3                        # ease-out: rápido al inicio, frena al final
+
+        def paso():
+            if any(q["art"].figure is None for q in piezas[:1]):   # la figura se borró: se cancela
+                self._animacion, self._piezas = None, None
+                return
+            avance = min(1.0, (time.perf_counter() - inicio) * 1000 / duracion)
+            self.restore_region(self._fondo)
+            for q in piezas:
+                art, tipo = q["art"], q["tipo"]
+                if tipo == "crecer":
+                    t = (avance - q["inicio"]) / 0.3
+                    if t <= 0:
+                        continue
+                    art.set_width(q["ancho"] * suave(t))
+                    art.set_alpha((q["alfa"] if q["alfa"] is not None else 1.0) * min(1.0, t * 2.5))
+                elif tipo == "barrer":
+                    bbox = q["ax"].bbox
+                    borde = bbox.x0 + bbox.width * suave(avance / 0.9)
+                    art.set_clip_box(Bbox([[0, 0], [borde, alto]]))
+                else:                                      # aparecer
+                    t = (avance - 0.6) / 0.4
+                    if t <= 0:
+                        continue
+                    art.set_alpha((q["alfa"] if q["alfa"] is not None else 1.0) * suave(t))
+                    if "alfa_caja" in q:
+                        a = q["alfa_caja"]
+                        art.get_bbox_patch().set_alpha((a if a is not None else 1.0) * suave(t))
+                q["ax"].draw_artist(art)
+            self.blit(figura.bbox)
+            if avance < 1.0:
+                self._animacion = widget.after(16, paso)
+            else:
+                self._animacion = None
+                self._restaurar_piezas()               # la imagen final ya está en pantalla
+
+        paso()
+
+    def _restaurar_piezas(self):
+        for q in self._piezas or ():
+            art = q["art"]
+            art.set_animated(False)
+            if q["tipo"] == "crecer":
+                art.set_width(q["ancho"])
+            if q["tipo"] == "barrer":
+                art.set_clip_box(q["caja"])
+            else:
+                art.set_alpha(q["alfa"])
+            if "alfa_caja" in q:
+                art.get_bbox_patch().set_alpha(q["alfa_caja"])
+        self._piezas = None
+
+    def detener_animacion(self):
+        """Corta una animación en curso y deja el gráfico completo."""
+        if self._animacion is not None:
+            self.get_tk_widget().after_cancel(self._animacion)
+            self._animacion = None
+            self._restaurar_piezas()
+            self.draw_idle()
 
     def resize(self, event):
         self._evento = event
@@ -76,15 +225,28 @@ class LienzoSuave(FigureCanvasTkAgg):
 
     def _aplicar_tamano(self):
         self._pendiente = None
-        if self._evento is not None:
-            super().resize(self._evento)
+        evento = self._evento
+        if evento is None:
+            return
+        tamano = (evento.width, evento.height)
+        if tamano == getattr(self, "_tamano", None):    # al volver a mostrar la página llega el mismo
+            return                                      # tamaño: no hace falta redibujar
+        self._tamano = tamano
+        self.detener_animacion()                       # un cambio de tamaño termina la animación
+        super().resize(evento)
 
 
 def nueva_figura():
     return Figure(figsize=(4, 2.6), dpi=100, facecolor=C["tarjeta"], layout="constrained")
 
 
+def activar_hover(fig, ax, funcion):
+    """funcion(x, y) -> (texto, (x, y) donde apuntar) o None. La usa LienzoSuave al mover el mouse."""
+    fig._hover = (ax, funcion)
+
+
 def _ejes(fig):
+    fig._hover = None
     fig.clear()
     ax = fig.add_subplot(111)
     ax.set_facecolor(C["tarjeta"])
@@ -94,77 +256,102 @@ def _ejes(fig):
 # --------------------------------------------------------------------------- #
 #  Gráfico 1: evolución de las colas en el tiempo
 # --------------------------------------------------------------------------- #
-def dibujar_colas(fig, resultado):
-    ax = _ejes(fig)
-    serie = resultado.serie_colas
-    if not serie:
-        return
-    # Varios eventos pueden ocurrir en el mismo minuto (llega y entra al instante):
-    # se queda solo el último estado de cada minuto para no dibujar picos de duración 0.
-    ultimo = {}
-    for fila in serie:
-        ultimo[fila[0]] = (fila[3], fila[4])
-    t = [0.0] + list(ultimo)
-    adm = [0] + [v[0] for v in ultimo.values()]
-    con = [0] + [v[1] for v in ultimo.values()]
-
-    for valores, color, nombre in ((adm, C["acento"], "Admisión"), (con, C["naranja"], "Consulta")):
-        ax.step(t, valores, where="post", color=color, linewidth=1.6, label=nombre)
-        ax.fill_between(t, valores, step="post", color=color, alpha=0.12, linewidth=0)
-
-    cierre = resultado.params.duracion
-    fin = max(t[-1], cierre) + 5
-    ax.axvspan(cierre, fin, color=C["control"], alpha=0.7, linewidth=0, zorder=0)
-    ax.axvline(cierre, color=C["texto3"], linestyle="--", linewidth=1)
-    ax.annotate("cierre", (cierre, 1), xycoords=("data", "axes fraction"), xytext=(-3, -2),
-                textcoords="offset points", va="top", ha="right", fontsize=FUENTE - 1, color=C["texto2"])
-
-    # Pico de la cola de consulta: el momento más congestionado del día
-    if max(con) > 0:
-        i = con.index(max(con))
-        ax.plot([t[i]], [con[i]], marker="o", markersize=5, color=C["naranja"], zorder=4)
-        ax.annotate(f"pico: {con[i]}", (t[i], con[i]), xytext=(0, 5), textcoords="offset points",
-                    ha="center", va="bottom", fontsize=FUENTE - 1, fontweight="bold", color=C["naranja"])
-
-    ax.set_xlim(0, fin)
-    ax.set_ylim(0, max(max(adm), max(con), 1) + 1)
-    ax.yaxis.set_major_locator(MaxNLocator(integer=True))
-    # Eje X en horas del día (la jornada abre a las 08:00): más claro que "minuto 240"
+def _eje_horas(ax, fin):
+    """Eje X en horas del día (la jornada abre a las 08:00)."""
     paso = 120 if fin > 300 else 60
     marcas = list(range(0, int(fin) + 1, paso))
-    ax.set_xticks(marcas, [f"{8 + m // 60:02d}:{m % 60:02d}" for m in marcas])
-    ax.set_xlabel("Hora del día")
-    ax.set_ylabel("Pacientes en cola")
-    ax.legend(loc="upper left", ncols=2)
+    ax.set_xticks(marcas, [analisis.hora(m) for m in marcas])
 
 
-# --------------------------------------------------------------------------- #
-#  Gráfico 2: espera por etapa (admisión vs consulta)
-# --------------------------------------------------------------------------- #
-def dibujar_esperas(fig, resultado, ind):
+def dibujar_colas(fig, resultado):
+    """Cola promedio cada 15 min (suaviza los escalones minuto a minuto)."""
     ax = _ejes(fig)
-    pacientes = resultado.pacientes
-    etapas = (("Admisión", [x.espera_admision for x in pacientes], ind["espera_admision"], C["acento"]),
-              ("Consulta", [x.espera_consulta for x in pacientes], ind["espera_consulta"], C["naranja"]))
-    for fila, (nombre, valores, promedio, color) in enumerate(etapas):
-        ax.barh(fila, promedio, height=0.55, color=color, alpha=0.25, zorder=1)
-        # Un punto por paciente, con un pequeño desplazamiento vertical fijo (no aleatorio)
-        desplazamiento = [((i * 37) % 11 - 5) * 0.035 for i in range(len(valores))]
-        ax.scatter(valores, [fila + d for d in desplazamiento], s=16, color=color, alpha=0.7,
-                   linewidths=0, zorder=2)
-        ax.plot([promedio, promedio], [fila - 0.3, fila + 0.3], color=color, linewidth=2.2, zorder=3)
+    if not resultado.serie_colas:
+        return
+    inicios, adm, con = analisis.colas_promedio(resultado, paso=15)
+    max_adm, max_con = analisis.colas_maximas(resultado, paso=15)
+    centros = [t + 7.5 for t in inicios]
+    cierre = resultado.params.duracion
+    fin = max(resultado.fin_simulacion, cierre) + 5
 
+    pico = analisis.ventana_pico(resultado)
+    if pico:
+        ax.axvspan(*pico, color=C["naranja"], alpha=0.10, linewidth=0, zorder=0)._anim = "fondo"
+    ax.axvspan(cierre, fin, color=C["control"], alpha=0.7, linewidth=0, zorder=0)._anim = "fondo"
+    ax.axvline(cierre, color=C["texto3"], linestyle="--", linewidth=1)
+    for valores, color, nombre in ((con, C["naranja"], "Consulta"), (adm, C["acento"], "Recepción")):
+        ax.plot(centros, valores, color=color, linewidth=2, label=nombre, solid_capstyle="round")
+        ax.fill_between(centros, valores, color=color, alpha=0.12, linewidth=0)
+
+    ax.set_xlim(0, fin)
+    ax.set_ylim(0, max(max(con), max(adm), 1) * 1.25)
+    _eje_horas(ax, fin)
+    _leyenda_arriba(ax)
+
+    def hover(x, _y):
+        k = int(x // 15)
+        if not 0 <= k < len(inicios):
+            return None
+        nota = None
+        if inicios[k] >= cierre:
+            nota = "Después del cierre: solo terminan los que ya estaban"
+        elif pico and pico[0] <= inicios[k] < pico[1]:
+            nota = "La hora con más pacientes esperando"
+        llegaron = sum(1 for q in resultado.pacientes if inicios[k] <= q.llegada < inicios[k] + 15)
+
+        def personas(n):
+            return "nadie" if n == 0 else f"hasta {n} {'persona' if n == 1 else 'personas'}"
+
+        valor = (f"Hasta {max_con[k]} esperando al médico" if max_con[k]
+                 else "Nadie esperando al médico")
+        return {"encabezado": f"{analisis.hora(inicios[k])} – {analisis.hora(inicios[k] + 15)}",
+                "valor": valor, "color": C["naranja"],
+                "filas": [("En la fila de recepción", personas(max_adm[k])),
+                          ("Llegaron en estos 15 min", f"{llegaron} paciente{'s' if llegaron != 1 else ''}"),
+                          ("Promedio del tramo (la línea)", f"{con[k]:.1f} esperando")],
+                "nota": nota}
+
+    activar_hover(fig, ax, hover)
+
+
+def dibujar_esperas(fig, resultado, ind):
+    """Espera promedio en cada etapa contra la meta (umbral)."""
+    ax = _ejes(fig)
     umbral = resultado.params.umbral_espera
+    etapas = (("Recepción", ind["espera_admision"], C["acento"]), ("Consulta", ind["espera_consulta"], C["naranja"]))
+    for fila, (nombre, valor, color) in enumerate(etapas):
+        ax.barh(fila, valor, height=0.5, color=color)
+        ax.annotate(f"{valor:.1f} min", (valor, fila), xytext=(5, 0), textcoords="offset points", va="center",
+                    fontsize=FUENTE + 1, fontweight="bold", color=C["texto"])
     ax.axvline(umbral, color=C["rojo"], linestyle="--", linewidth=1)
-    ax.annotate(f"umbral {umbral:g}", (umbral, 1), xycoords=("data", "axes fraction"), xytext=(-3, -2),
+    ax.annotate(f"meta {umbral:g} min", (umbral, 1), xycoords=("data", "axes fraction"), xytext=(-3, -2),
                 textcoords="offset points", va="top", ha="right", fontsize=FUENTE - 1, color=C["rojo"])
-
-    ax.set_yticks([0, 1], [f"{e[0]}\nprom. {e[2]:.1f} min" for e in etapas])
-    ax.set_ylim(-0.6, 1.6)
-    maximo = max([umbral] + [v for e in etapas for v in e[1]])
-    ax.set_xlim(0, maximo * 1.1 + 1)
-    ax.set_xlabel("Minutos de espera")
+    ax.set_yticks([0, 1], [e[0] for e in etapas])
+    ax.set_ylim(-0.6, 1.8)
+    ax.set_xlim(0, max(umbral, max(e[1] for e in etapas)) * 1.25)
+    ax.set_xlabel("Minutos de espera (promedio)")
     ax.grid(axis="y", visible=False)
+
+    pacientes = resultado.pacientes
+    detalle = {0: [x.espera_admision for x in pacientes], 1: [x.espera_consulta for x in pacientes]}
+
+    def hover(_x, y):
+        fila = int(round(y))
+        if fila not in detalle or abs(y - fila) > 0.4 or not detalle[fila]:
+            return None
+        esperas = detalle[fila]
+        sin_esperar = sum(1 for v in esperas if v < 0.5)
+        largos = sum(1 for v in esperas if v > umbral)
+        nombre, promedio, color = etapas[fila]
+        return {"encabezado": f"ESPERA EN {nombre.upper()}", "valor": f"{promedio:.1f} min en promedio",
+                "color": color,
+                "filas": [("La más larga", f"{max(esperas):.0f} min"),
+                          ("Sin esperar", f"{sin_esperar} de {len(esperas)}"),
+                          (f"Más de {umbral:g} min", str(largos))],
+                "nota": (f"{largos} paciente(s) superaron la meta" if largos else "Todos dentro de la meta"),
+                "color_nota": "rojo" if largos else "verde"}
+
+    activar_hover(fig, ax, hover)
 
 
 # --------------------------------------------------------------------------- #
@@ -211,6 +398,114 @@ def dibujar_utilizacion(fig, resultado, ind):
     ax.set_xticks([0, 0.5, 1])
     ax.set_xlabel("% del horario ocupado")
     ax.grid(axis="y", visible=False)
+
+
+def dibujar_agenda(fig, resultado, ind):
+    """Gráfico 3 (utilización de recursos) como agenda: cuándo atendió cada ventanilla y cada médico.
+
+    Cada bloque redondeado es un paciente; los huecos son tiempo libre; a la derecha, el % del
+    horario ocupado en una píldora de color.
+    """
+    from matplotlib.patches import FancyBboxPatch
+    ax = _ejes(fig)
+    p = resultado.params
+    pacientes = resultado.pacientes
+    cierre = p.duracion
+    fin = max(resultado.fin_simulacion, cierre) + 5
+    filas = []      # (nombre, color, pacientes ordenados, atributo inicio, atributo fin, utilización)
+    for prefijo, inicio, final, capacidad, color in (
+            ("Recepción", "inicio_registro", "fin_registro", p.n_ventanillas, C["acento"]),
+            ("Médico", "inicio_consulta", "fin_consulta", p.n_medicos, C["naranja"])):
+        asignacion = asignar_servidores(pacientes, inicio, final, capacidad)
+        uso = utilizacion_por_servidor(resultado, inicio, final, capacidad)
+        for k in range(capacidad):
+            atendidos = sorted((x for x in pacientes if asignacion[x.id] == k), key=lambda x: getattr(x, inicio))
+            nombre = prefijo if (capacidad == 1 and prefijo == "Recepción") else f"{prefijo} {k + 1}"
+            filas.append((nombre, color, atendidos, inicio, final, uso[k]))
+    n = len(filas)
+
+    # Radio de las esquinas (~3 px) convertido a minutos y a filas según el tamaño de la figura
+    ancho_px = max(200.0, fig.get_size_inches()[0] * fig.dpi * 0.85)
+    alto_px = max(80.0, fig.get_size_inches()[1] * fig.dpi * 0.8)
+    min_por_px = fin / ancho_px
+    filas_por_px = (n + 0.2) / alto_px
+    aspecto = filas_por_px / min_por_px
+
+    def bloque(x0, y0, ancho, alto, color, radio_px, zorden, alfa=1.0):
+        radio = min(radio_px * min_por_px, ancho / 2)
+        ax.add_patch(FancyBboxPatch((x0, y0), ancho, alto, boxstyle=f"round,pad=0,rounding_size={radio}",
+                                    mutation_aspect=aspecto, facecolor=color, edgecolor="none",
+                                    zorder=zorden, alpha=alfa))
+
+    pico = analisis.ventana_pico(resultado)
+    if pico:
+        ax.axvspan(*pico, facecolor=C["naranja"], alpha=0.08, linewidth=0, zorder=0)._anim = "fondo"
+        ax.axvspan(*pico, facecolor="none", edgecolor=C["naranja"], linestyle=(0, (3, 3)), linewidth=1,
+                   zorder=3)._anim = "aparecer"
+        ax.annotate(f"más pacientes esperando · {analisis.hora(pico[0])}–{analisis.hora(pico[1])}",
+                    ((pico[0] + pico[1]) / 2, 1), xycoords=("data", "axes fraction"), xytext=(0, 3),
+                    textcoords="offset points", ha="center", va="bottom", fontsize=FUENTE - 1, color=C["naranja"],
+                    fontweight="bold")
+    ax.axvspan(cierre, fin, color=C["control"], alpha=0.6, linewidth=0, zorder=0)._anim = "fondo"
+    ax.axvline(cierre, color=C["texto3"], linestyle=(0, (3, 3)), linewidth=1)
+
+    alto = 0.56
+    for i, (nombre, color, atendidos, inicio, final, uso) in enumerate(filas):
+        y = n - 1 - i
+        bloque(0, y - alto / 2, cierre, alto, C["control"], 7, 1, 0.6)
+        for x in atendidos:
+            a, b = getattr(x, inicio), getattr(x, final)
+            bloque(a + 0.25, y - alto / 2, max(0.4, b - a - 0.5), alto, color, 3, 2)
+        nivel = analisis.nivel_utilizacion(uso)
+        fondo, letra = {"rojo": (C["rojo_suave"], C["rojo"]), "naranja": (C["naranja_suave"], C["naranja"])}.get(
+            nivel, (C["verde_suave"], "#248A3D"))
+        ax.annotate(f"{uso:.0%}", (1.0, y), xycoords=("axes fraction", "data"), xytext=(10, 0),
+                    textcoords="offset points", va="center", ha="left", fontsize=FUENTE + 1, fontweight="bold",
+                    color=letra, annotation_clip=False,
+                    bbox=dict(boxstyle="round,pad=0.45,rounding_size=0.9", fc=fondo, ec="none"))
+    ax.set_yticks(range(n), [f[0] for f in reversed(filas)])
+    ax.set_ylim(-0.6, n - 0.4)
+    ax.set_xlim(0, fin)
+    _eje_horas(ax, fin)
+    ax.grid(axis="y", visible=False)
+    ax.tick_params(axis="y", length=0)
+    for lado in ("left", "bottom"):
+        ax.spines[lado].set_visible(False)
+
+    def hover(x, y):
+        fila = int(round(y))
+        if not 0 <= fila < n or abs(y - fila) > alto / 2 + 0.05:
+            return None
+        nombre, color, atendidos, inicio, final, uso = filas[n - 1 - fila]
+        es_recepcion = nombre.startswith("Recepción")
+        en_pico = bool(pico) and pico[0] <= x <= pico[1]
+        for paciente in atendidos:
+            a, b = getattr(paciente, inicio), getattr(paciente, final)
+            if a <= x <= b:
+                espera = paciente.espera_admision if es_recepcion else paciente.espera_consulta
+                nota, color_nota = None, "naranja"
+                if b > cierre:
+                    nota = "Terminó después del cierre"
+                elif not es_recepcion and espera > p.umbral_espera:
+                    nota, color_nota = f"Esperó más de {p.umbral_espera:g} min", "rojo"
+                elif en_pico:
+                    nota = "En la hora con más pacientes esperando"
+                return {"encabezado": f"{nombre.upper()} · PACIENTE {paciente.id}",
+                        "valor": f"{analisis.hora(a)} – {analisis.hora(b)}", "color": color,
+                        "filas": [("Duración", f"{b - a:.0f} min"),
+                                  ("Esperó antes", "nada" if espera < 0.5 else f"{espera:.0f} min"),
+                                  ("Llegó a la clínica", analisis.hora(paciente.llegada))],
+                        "nota": nota, "color_nota": color_nota}
+        if x > cierre:
+            return None
+        # Hueco: tiempo libre entre el paciente anterior y el siguiente
+        antes = max((getattr(q, final) for q in atendidos if getattr(q, final) <= x), default=0.0)
+        despues = min(min((getattr(q, inicio) for q in atendidos if getattr(q, inicio) >= x), default=cierre), cierre)
+        return {"encabezado": f"{nombre.upper()} · LIBRE", "color": "#9CA3AF",
+                "valor": f"{analisis.hora(antes)} – {analisis.hora(despues)}",
+                "filas": [("Tiempo libre", f"{despues - antes:.0f} min"), ("Ocupado en el día", f"{uso:.0%}")]}
+
+    activar_hover(fig, ax, hover)
 
 
 # --------------------------------------------------------------------------- #
@@ -446,7 +741,8 @@ if __name__ == "__main__":
     ind = calcular_indicadores(res)
     for nombre, dibujar in (("colas", lambda f: dibujar_colas(f, res)),
                             ("esperas", lambda f: dibujar_esperas(f, res, ind)),
-                            ("utilizacion", lambda f: dibujar_utilizacion(f, res, ind))):
+                            ("utilizacion", lambda f: dibujar_utilizacion(f, res, ind)),
+                            ("agenda", lambda f: dibujar_agenda(f, res, ind))):
         fig = nueva_figura()
         dibujar(fig)
         fig.savefig(f"prueba_{nombre}.png")

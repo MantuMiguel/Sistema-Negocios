@@ -30,10 +30,12 @@ from modelo import ejecutar_simulacion, calcular_indicadores, ETIQUETAS, INDICAD
 import montecarlo
 import validacion
 import analisis
-from vivo import VistaEnVivo
+import iconos
+from vivo import VistaEnVivo, asignar_servidores
 from panel_vivo import PanelEnVivo
 import graficos
-from estilo import (C, fuente, color_por_nivel, Tarjeta, TarjetaIndicador, Chip, Stepper, FilaNavegable,
+from estilo import (C, fuente, FranjaIndicadores, color_por_nivel, Tarjeta, TarjetaIndicador, TarjetaKPI, BotonAyuda, Globo, con_globo,
+                    estilo_segmentado, Chip, Stepper, FilaNavegable,
                     separador, boton_principal, boton_secundario, titulo_seccion, estilo_tabla)
 
 
@@ -74,7 +76,7 @@ VALORES_EXCEL = {clave: inicial for _, _, campos in GRUPOS for clave, _, _, inic
 
 SECCIONES = (                  # (clave, nombre, ícono)
     ("vivo", "Simulación en vivo", "▶"),
-    ("jornada", "Dashboard", "◷"),
+    ("jornada", "Resumen del día", "◷"),
     ("montecarlo", "Monte Carlo", "▦"),
     ("escenarios", "Escenarios", "⇄"),
     ("validacion", "Validación", "✓"),
@@ -106,6 +108,11 @@ def leer_experimento(valores):
 
 def minutos(valor):
     return f"{valor:.1f} min"
+
+
+def plural(n, singular, plural_=None):
+    """plural(1, 'médico') -> '1 médico'; plural(2, 'médico') -> '2 médicos'."""
+    return f"{n} {singular if n == 1 else (plural_ or singular + 's')}"
 
 
 def porcentaje(valor):
@@ -281,6 +288,12 @@ class AppClinica:
         self.contenedor.grid_columnconfigure(0, weight=1)
         self.contenedor.grid_rowconfigure(0, weight=1)
         self._crear_pie(principal)
+        self.globo = Globo(self.root)          # globo de información (chips y gráficos)
+        self.contenido_chips = {}
+        for clave, chip in self.chips.items():
+            con_globo(chip, self.globo, lambda c=clave: self.contenido_chips.get(c), fondo=C["fondo"])
+        self.estados = {}                      # último mensaje del pie por sección
+        self.pagina_actual = None
         # Lo que se oculta en la simulación en vivo (pantalla completa).
 
         self._crear_pagina_inicio()
@@ -296,6 +309,18 @@ class AppClinica:
             var.trace_add("write", lambda *_: self._al_cambiar_parametros())
         self._al_cambiar_parametros()
         self.ir_a(PAGINA_INICIAL)
+        self.root.after(2500, self._precalentar_tabla)
+
+    def _precalentar_tabla(self):
+        """La primera vez que Tk muestra la tabla tarda ~100 ms; se hace aquí, tapada por la vista en vivo."""
+        if self.pagina_actual != "vivo":
+            return
+        pagina = self.paginas["jornada"]
+        pagina.grid()
+        self._cambiar_vista_jornada("Tabla de pacientes")
+        self.root.update_idletasks()
+        self._cambiar_vista_jornada(self.selector_jornada.get())
+        pagina.grid_remove()
 
     # ======================================================================= #
     #  Estructura general
@@ -307,24 +332,24 @@ class AppClinica:
         lateral.grid_columnconfigure(0, weight=1)
 
         marca = ctk.CTkFrame(lateral, fg_color="transparent")
-        marca.grid(row=0, column=0, sticky="ew", padx=16, pady=(22, 18))
-        ctk.CTkLabel(marca, text="+", width=34, height=34, corner_radius=9, fg_color=C["acento"],
-                     text_color="white", font=fuente(22, "bold")).pack(side="left")
+        marca.grid(row=0, column=0, sticky="ew", padx=18, pady=(24, 22))
+        ctk.CTkLabel(marca, text="", image=iconos.logo(36, C["acento"])).pack(side="left")
         textos = ctk.CTkFrame(marca, fg_color="transparent")
         textos.pack(side="left", padx=10)
         ctk.CTkLabel(textos, text="Salud Integral", font=fuente(14, "bold"), text_color=C["texto"], height=18).pack(anchor="w")
         ctk.CTkLabel(textos, text="Simulador clínico", font=fuente(11), text_color=C["texto2"], height=14).pack(anchor="w")
 
-        for fila, (clave, nombre, icono) in enumerate(SECCIONES, start=1):
-            boton = ctk.CTkButton(lateral, text=f"  {icono}     {nombre}", anchor="w", height=34, corner_radius=8,
+        # Íconos dibujados (iguales en Mac y Windows): gris normal, blanco cuando el botón está activo
+        self.iconos_nav = {}
+        for fila, (clave, nombre, _simbolo) in enumerate(SECCIONES, start=1):
+            self.iconos_nav[clave] = (iconos.icono(clave, C["texto2"]), iconos.icono(clave, "#FFFFFF"))
+            boton = ctk.CTkButton(lateral, text=nombre, image=self.iconos_nav[clave][0], compound="left",
+                                  anchor="w", height=40, corner_radius=10, border_spacing=10,
                                   fg_color="transparent", hover_color=C["control_hover"], text_color=C["texto"],
                                   font=fuente(13), command=lambda c=clave: self.ir_a(c))
-            boton.grid(row=fila, column=0, sticky="ew", padx=10, pady=1)
+            boton.grid(row=fila, column=0, sticky="ew", padx=12, pady=2)
             self.botones_nav[clave] = boton
-
         lateral.grid_rowconfigure(len(SECCIONES) + 1, weight=1)
-        ctk.CTkLabel(lateral, text="Grupo 7 · Inteligencia de Negocios", font=fuente(11),
-                     text_color=C["texto3"]).grid(row=len(SECCIONES) + 2, column=0, sticky="w", padx=18, pady=16)
 
     def _crear_barra_superior(self, padre):
         barra = self.barra_superior = ctk.CTkFrame(padre, fg_color="transparent", height=60)
@@ -385,14 +410,25 @@ class AppClinica:
             self._correr_escenarios()
         if clave == "montecarlo" and self.ultimo_mc is None and not self.mc_corriendo:
             self._correr_montecarlo()                     # la primera vez se corre solo (tarda < 1 s)
+        self.globo.ocultar()
+        anterior, self.pagina_actual = self.pagina_actual, clave
+        self.estado.configure(text=self.estados.get(clave, " "))
+        if clave == "jornada" and anterior != "jornada":
+            self.root.after(60, self._animar_jornada)       # los gráficos se "construyen" al entrar
         for c, boton in self.botones_nav.items():
             activo = c == clave
-            boton.configure(fg_color=C["acento_suave"] if activo else "transparent",
-                            text_color=C["acento"] if activo else C["texto"],
-                            font=fuente(13, "bold" if activo else "normal"))
+            boton.configure(fg_color=C["acento"] if activo else "transparent",
+                            hover_color=C["acento"] if activo else C["control_hover"],
+                            text_color="#FFFFFF" if activo else C["texto"],
+                            image=self.iconos_nav[c][1 if activo else 0])
+        # (sin cambiar la fuente a negrita: reconfigurar fuentes de 6 botones costaba ~60 ms por clic)
 
-    def mostrar_estado(self, texto):
-        self.estado.configure(text=texto)
+    def mostrar_estado(self, texto, pagina=None):
+        """Mensaje del pie. Con 'pagina', se guarda y solo se ve en esa sección (no en las demás)."""
+        if pagina:
+            self.estados[pagina] = texto
+        if pagina is None or pagina == self.pagina_actual:
+            self.estado.configure(text=texto)
 
     def abrir_parametros(self):
         """Abre el modal; si ya está abierto, solo lo trae al frente (nunca dos a la vez)."""
@@ -571,21 +607,23 @@ class AppClinica:
     # ======================================================================= #
     def _crear_pagina_jornada(self):
         pagina, self.subtitulo_jornada = self._nueva_pagina(
-            "jornada", "Dashboard de la jornada", "La misma jornada de la simulación en vivo, con más detalle.",
+            "jornada", "Resumen de la jornada", "La misma jornada de la simulación en vivo, con más detalle.",
             accion=("▶  Ver en vivo", lambda: self.ir_a("vivo")))
         pagina.grid_rowconfigure(2, weight=1)
 
-        # Selector de vista: análisis (gráficos) o tabla de eventos de los pacientes
-        barra = ctk.CTkFrame(pagina, fg_color="transparent")
-        barra.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+        # Selector de vista (análisis o tabla) y Exportar, en la misma línea del título: deja más alto
+        # para los gráficos.
+        cabecera = pagina.grid_slaves(row=0, column=0)[0]
+        cabecera.grid_configure(pady=(0, 12))
+        barra = ctk.CTkFrame(cabecera, fg_color="transparent")
+        barra.pack(side="right", padx=(0, 10))
         self.selector_jornada = ctk.CTkSegmentedButton(
-            barra, values=["Análisis", "Tabla de pacientes"], font=fuente(12), height=28,
-            selected_color=C["acento"], selected_hover_color=C["acento"], unselected_color=C["control"],
-            unselected_hover_color=C["control_hover"], text_color=C["texto"], command=self._cambiar_vista_jornada)
+            barra, values=["Análisis", "Tabla de pacientes"], font=fuente(12), height=30,
+            command=self._cambiar_vista_jornada, **estilo_segmentado())
         self.selector_jornada.set("Análisis")
-        self.selector_jornada.pack(side="left")
         self.boton_csv_jornada = boton_secundario(barra, "⤓  Exportar CSV…", self._exportar_jornada)
         self.boton_csv_jornada.pack(side="right")
+        self.selector_jornada.pack(side="right", padx=(0, 12))
 
         self.vistas_jornada = {"Análisis": self._crear_vista_analisis(pagina),
                                "Tabla de pacientes": self._crear_vista_pacientes(pagina)}
@@ -599,161 +637,243 @@ class AppClinica:
                 vista.grid_remove()
 
     def _crear_vista_analisis(self, pagina):
+        """Vista para el gerente: veredicto, 4 números y la agenda de cada recurso (poco texto)."""
         vista = ctk.CTkFrame(pagina, fg_color="transparent")
         vista.grid_columnconfigure(0, weight=1)
-        vista.grid_rowconfigure(2, weight=1, minsize=280)
+        vista.grid_rowconfigure(3, weight=3, minsize=150)
+        vista.grid_rowconfigure(4, weight=2, minsize=140)
 
-        # Indicadores de la jornada (una fila de 8 tarjetas compactas)
-        indicadores = ctk.CTkFrame(vista, fg_color="transparent")
-        indicadores.grid(row=0, column=0, sticky="ew")
-        definicion = (("recibidos", "Recibidos"), ("atendidos", "Atendidos"), ("pendientes", "Pendientes"),
-                      ("sin_iniciar_al_cierre", "Sin iniciar"), ("espera_admision", "Espera admisión"),
-                      ("espera_consulta", "Espera consulta"), ("tiempo_sistema", "Tiempo total"),
-                      ("utilizacion_medicos", "Uso médicos"))
-        self.tarjetas = {}
-        for i, (clave, titulo) in enumerate(definicion):
-            tarjeta = TarjetaIndicador(indicadores, titulo, compacta=True)
-            tarjeta.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 6, 0))
-            self.tarjetas[clave] = tarjeta
-        for col in range(8):
-            indicadores.grid_columnconfigure(col, weight=1, uniform="indicadores")
+        # 1) Veredicto en una línea
+        self.banda_veredicto = ctk.CTkFrame(vista, fg_color=C["control"], corner_radius=10)
+        self.banda_veredicto.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        self.icono_veredicto = ctk.CTkLabel(self.banda_veredicto, text="●", font=fuente(14, "bold"), width=18,
+                                            text_color=C["texto3"])
+        self.icono_veredicto.pack(side="left", padx=(14, 6), pady=9)
+        self.texto_veredicto = ctk.CTkLabel(self.banda_veredicto, text="—", font=fuente(13, "bold"),
+                                            text_color=C["texto"], anchor="w", justify="left")
+        self.texto_veredicto.pack(side="left", fill="x", expand=True, pady=9, padx=(0, 14))
+        self.banda_veredicto.bind("<Configure>", lambda e: self.texto_veredicto.configure(
+            wraplength=max(200, e.width - 60)))
 
-        # Lectura de la jornada: 4 ideas clave en lenguaje simple
-        lectura = Tarjeta(vista)
-        lectura.grid(row=1, column=0, sticky="ew", pady=(6, 12))
-        cabecera = ctk.CTkFrame(lectura, fg_color="transparent")
-        cabecera.grid(row=0, column=0, columnspan=4, sticky="ew", padx=16, pady=(12, 2))
-        ctk.CTkLabel(cabecera, text="Lectura de la jornada", font=fuente(13, "bold"),
-                     text_color=C["texto"]).pack(side="left")
-        ctk.CTkLabel(cabecera, text="Es UNA jornada (un día posible). Para decidir, mira Monte Carlo y Escenarios.",
-                     font=fuente(11), text_color=C["texto3"]).pack(side="right")
-        self.ideas_jornada = []
-        for i in range(4):
-            lectura.grid_columnconfigure(i, weight=1, uniform="ideas")
-            celda = ctk.CTkFrame(lectura, fg_color="transparent")
-            celda.grid(row=1, column=i, sticky="new", padx=(16 if i == 0 else 8, 16 if i == 3 else 8), pady=(4, 14))
-            celda.grid_columnconfigure(1, weight=1)
-            punto = ctk.CTkFrame(celda, width=8, height=8, corner_radius=4, fg_color=C["texto3"])
-            punto.grid(row=0, column=0, sticky="w", padx=(0, 6))
-            titulo = ctk.CTkLabel(celda, text="—", font=fuente(12, "bold"), text_color=C["texto"], anchor="w",
-                                  height=18)
-            titulo.grid(row=0, column=1, sticky="ew")
-            texto = ctk.CTkLabel(celda, text=" ", font=fuente(11), text_color=C["texto2"], anchor="nw",
-                                 justify="left")
-            texto.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(2, 0))
-            celda.bind("<Configure>", lambda e, l=texto: l.configure(wraplength=max(120, e.width - 4)))
-            self.ideas_jornada.append((punto, titulo, texto))
+        # 2) Cuatro números que responden: ¿alcanzan los médicos?
+        fila = ctk.CTkFrame(vista, fg_color="transparent")
+        fila.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        umbral = "el umbral"
+        ayudas = (
+            ("atendidos", "Atendidos",
+             "Pacientes que terminaron su consulta antes del cierre. Los demás (pendientes) también fueron "
+             "atendidos, pero terminaron después de la hora de cierre."),
+            ("espera", "Espera por un médico",
+             "Minutos promedio entre terminar el registro y entrar al consultorio. Es la espera que más "
+             f"siente el paciente; se compara con {umbral} de la gerencia."),
+            ("uso", "Médicos ocupados",
+             "Parte del horario en que los médicos estuvieron atendiendo. Sobre 85 % no queda margen para "
+             "un día más cargado; bajo 50 % sobra personal."),
+            ("libre", "Tiempo libre de los médicos",
+             "Horas del horario en que los médicos estuvieron sin atender a nadie (sumando a todos). Abajo, "
+             "lo mismo para la recepción. Si al contratar a alguien más este tiempo sube mucho, esa persona "
+             "no se aprovecha."))
+        self.kpis = {}
+        for i, (clave, titulo, ayuda) in enumerate(ayudas):
+            fila.grid_columnconfigure(i, weight=1, uniform="kpi")
+            tarjeta = TarjetaKPI(fila, titulo, ayuda)
+            tarjeta.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 8, 0))
+            self.kpis[clave] = tarjeta
 
-        # Los 3 gráficos obligatorios de la jornada, cada uno con su pregunta y su conclusión
-        fila_graficos = ctk.CTkFrame(vista, fg_color="transparent")
-        fila_graficos.grid(row=2, column=0, sticky="nsew")
-        fila_graficos.grid_rowconfigure(0, weight=1)
+        # 2b) El resto de indicadores del enunciado, en tarjetas compactas (pasa el mouse: qué es)
+        extras = (
+            ("recibidos", "Pacientes recibidos", "Todos los que llegaron antes del cierre (atendidos + pendientes)."),
+            ("espera_adm", "Espera en recepción", "Minutos promedio en la fila de admisión antes de registrarse."),
+            ("sistema", "Tiempo en la clínica", "Minutos promedio desde que llega hasta que sale de la consulta "
+                                                "(tiempo en el sistema)."),
+            ("cola", "Cola máxima", "La mayor cantidad de pacientes esperando al mismo tiempo, para el médico y "
+                                    "en recepción."),
+            ("pendientes", "Pendientes al cierre", "Pacientes que a la hora de cierre seguían en la clínica: en "
+                                                   "consulta o sin haberla empezado (sin iniciar)."))
+        self.franja_extras = FranjaIndicadores(vista, [(c, t) for c, t, _a in extras])
+        self.franja_extras.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+        for clave, titulo, ayuda in extras:
+            con_globo(self.franja_extras.celdas[clave][0], self.globo,
+                      lambda t=titulo, a=ayuda: {"encabezado": t.upper(), "filas": [], "nota": a,
+                                                 "color_nota": "acento"}, fondo=C["fondo"])
+
+        # 3) Gráfico principal: la agenda de cada recurso (gráfico 3, utilización)
         self.figuras = {}          # clave -> (Figure, LienzoSuave)
-        self.conclusiones_graficos = {}
         graficos.preparar_estilo()
-        definicion = (
-            ("colas", "Gráfico 1 · ¿Cuándo se forman las colas?",
-             "Pacientes esperando en cada minuto del día. La zona gris es después del cierre."),
-            ("esperas", "Gráfico 2 · ¿En qué etapa se espera más?",
-             "Cada punto es un paciente; la raya gruesa es el promedio. Línea roja = umbral."),
-            ("utilizacion", "Gráfico 3 · ¿Qué tan ocupados están?",
-             "% del horario que cada recurso pasó atendiendo. Sobre 85 % = sobrecarga."))
-        for i, (clave, titulo, ayuda) in enumerate(definicion):
-            tarjeta = Tarjeta(fila_graficos)
-            tarjeta.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 6, 0))
-            fila_graficos.grid_columnconfigure(i, weight=3 if i == 0 else 2, uniform="graficos")
-            ctk.CTkLabel(tarjeta, text=titulo, font=fuente(13, "bold"), text_color=C["texto"],
-                         anchor="w").pack(fill="x", padx=16, pady=(12, 0))
-            etiqueta_ayuda = ctk.CTkLabel(tarjeta, text=ayuda, font=fuente(11), text_color=C["texto3"],
-                                          anchor="w", justify="left")
-            etiqueta_ayuda.pack(fill="x", padx=16)
-            conclusion = ctk.CTkLabel(tarjeta, text=" ", font=fuente(11, "bold"), text_color=C["texto2"],
-                                      anchor="w", justify="left", fg_color=C["fondo"], corner_radius=8)
-            conclusion.pack(side="bottom", fill="x", padx=12, pady=(0, 12), ipady=5, ipadx=4)
-            tarjeta.bind("<Configure>", lambda e, ls=(etiqueta_ayuda, conclusion): [
-                l.configure(wraplength=max(140, e.width - 44)) for l in ls])
-            figura = graficos.nueva_figura()
-            lienzo = graficos.LienzoSuave(figura, master=tarjeta)
-            lienzo.get_tk_widget().configure(background=C["tarjeta"], highlightthickness=0, width=200, height=160)
-            lienzo.get_tk_widget().pack(fill="both", expand=True, padx=10, pady=(2, 4))
-            self.figuras[clave] = (figura, lienzo)
-            self.conclusiones_graficos[clave] = conclusion
+        self._tarjeta_grafico(vista, "agenda", "¿Cuándo atendió cada uno?",
+                              "Cada bloque es un paciente atendido y los huecos son tiempo libre; a la derecha, "
+                              "el % del horario ocupado. La franja naranja marca la hora en que más pacientes "
+                              "esperaban a un médico. Pasa el mouse sobre un bloque para ver el detalle.").grid(
+            row=3, column=0, sticky="nsew", pady=(0, 10))
+
+        # 4) Los otros dos gráficos obligatorios, más pequeños
+        abajo = ctk.CTkFrame(vista, fg_color="transparent")
+        abajo.grid(row=4, column=0, sticky="nsew")
+        abajo.grid_rowconfigure(0, weight=1)
+        for i, (clave, titulo, ayuda) in enumerate((
+                ("colas", "Pacientes en cola durante el día",
+                 "Cuántos pacientes esperaban, en promedio cada 15 minutos. La zona gris es después del cierre. "
+                 "Pasa el mouse para ver el valor de cada tramo."),
+                ("esperas", "Espera por etapa",
+                 "Minutos promedio que se espera en recepción y para el médico. La línea roja es la meta. "
+                 "Pasa el mouse sobre una barra para ver la espera más larga."))):
+            abajo.grid_columnconfigure(i, weight=3 if i == 0 else 2, uniform="abajo")
+            self._tarjeta_grafico(abajo, clave, titulo, ayuda).grid(row=0, column=i, sticky="nsew",
+                                                                    padx=(0 if i == 0 else 8, 0))
         return vista
 
+    def _tarjeta_grafico(self, padre, clave, titulo, ayuda):
+        """Tarjeta con título, ⓘ que despliega la explicación y el gráfico de matplotlib."""
+        tarjeta = Tarjeta(padre)
+        cabecera = ctk.CTkFrame(tarjeta, fg_color="transparent")
+        cabecera.pack(fill="x", padx=(16, 8), pady=(10, 0))
+        ctk.CTkLabel(cabecera, text=titulo, font=fuente(13, "bold"), text_color=C["texto"]).pack(side="left")
+        texto = ctk.CTkLabel(tarjeta, text=ayuda, font=fuente(11), text_color=C["texto2"], anchor="w",
+                             justify="left", fg_color=C["fondo"], corner_radius=8)
+        tarjeta.bind("<Configure>", lambda e: texto.configure(wraplength=max(140, e.width - 44)))
+
+        def mostrar(abierta):
+            if abierta:
+                texto.pack(fill="x", padx=12, pady=(4, 0), ipadx=4, ipady=4, after=cabecera)
+            else:
+                texto.pack_forget()
+
+        BotonAyuda(cabecera, mostrar).pack(side="right")
+        figura = graficos.nueva_figura()
+        lienzo = graficos.LienzoSuave(figura, master=tarjeta)
+        lienzo.globo = self.globo
+        lienzo.get_tk_widget().configure(background=C["tarjeta"], highlightthickness=0, width=200, height=120)
+        lienzo.get_tk_widget().pack(fill="both", expand=True, padx=10, pady=(2, 8))
+        self.figuras[clave] = (figura, lienzo)
+        return tarjeta
+
     def _crear_vista_pacientes(self, pagina):
+        """Un paciente por fila, en horas del día (el CSV guarda los minutos exactos, como el Excel)."""
         tabla = Tarjeta(pagina)
         tabla.grid_columnconfigure(0, weight=1)
         tabla.grid_rowconfigure(1, weight=1)
         cabecera = ctk.CTkFrame(tabla, fg_color="transparent")
-        cabecera.grid(row=0, column=0, columnspan=2, sticky="ew", padx=16, pady=(12, 4))
-        ctk.CTkLabel(cabecera, text="Tabla de eventos · un paciente por fila (minutos desde la apertura)",
-                     font=fuente(13, "bold"), text_color=C["texto"]).pack(side="left")
-        for texto, color in (("Sin iniciar", "rojo"), ("Pendiente", "naranja"), ("Atendido", "verde")):
-            Chip(cabecera, texto, color).pack(side="right", padx=(6, 0))
+        cabecera.grid(row=0, column=0, columnspan=2, sticky="ew", padx=16, pady=(14, 10))
+        textos = ctk.CTkFrame(cabecera, fg_color="transparent")
+        textos.pack(side="left")
+        ctk.CTkLabel(textos, text="Pacientes de la jornada", font=fuente(14, "bold"), text_color=C["texto"],
+                     height=18).pack(anchor="w")
+        ctk.CTkLabel(textos, text="Horas del día · el CSV guarda los minutos exactos, como el Excel",
+                     font=fuente(11), text_color=C["texto3"], height=14).pack(anchor="w")
+        self.filtro_pacientes = ctk.CTkSegmentedButton(
+            cabecera, values=["Todos"], font=fuente(12), height=30, command=lambda _v: self._llenar_tabla_pacientes(),
+            **estilo_segmentado())
+        self.filtro_pacientes.pack(side="right")
+        self.filtro_pacientes.set("Todos")
 
-        columnas = (("id", "N°", 50), ("llegada", "Llegada", 80), ("ini_reg", "Inicio registro", 110),
-                    ("fin_reg", "Fin registro", 100), ("esp_adm", "Espera admisión", 120),
-                    ("ini_con", "Inicio consulta", 115), ("fin_con", "Fin consulta", 105),
-                    ("esp_con", "Espera consulta", 120), ("t_sis", "Tiempo en sistema", 130), ("estado", "Estado", 100))
+        columnas = (("id", "N°", 46, "center"), ("llegada", "Llegó", 70, "center"),
+                    ("registro", "Registro", 120, "center"), ("esp_adm", "Espera recepción", 120, "e"),
+                    ("consulta", "Consulta", 120, "center"), ("medico", "Médico", 80, "center"),
+                    ("esp_con", "Espera médico", 115, "e"), ("t_sis", "Tiempo total", 100, "e"),
+                    ("estado", "Estado", 120, "w"))
         self.tabla_pacientes = ttk.Treeview(tabla, columns=[c[0] for c in columnas], show="headings",
                                             style=self.estilo_tabla, height=12)
-        for clave, titulo, ancho in columnas:
-            self.tabla_pacientes.heading(clave, text=titulo, anchor="e" if clave not in ("estado",) else "center")
-            self.tabla_pacientes.column(clave, width=ancho, minwidth=50, anchor="e" if clave != "estado" else "center")
-        self.tabla_pacientes.tag_configure("pendiente", background=C["naranja_suave"])
-        self.tabla_pacientes.tag_configure("sin_iniciar", background=C["rojo_suave"])
+        for clave, titulo, ancho, anclaje in columnas:
+            self.tabla_pacientes.heading(clave, text=titulo, anchor=anclaje)
+            self.tabla_pacientes.column(clave, width=ancho, minwidth=46, anchor=anclaje)
+        self.tabla_pacientes.tag_configure("par", background="#F7F7FA")
+        self.tabla_pacientes.tag_configure("pendiente", background=C["naranja_suave"], foreground="#C93400")
+        self.tabla_pacientes.tag_configure("sin_iniciar", background=C["rojo_suave"], foreground="#D70015")
         self.tabla_pacientes.grid(row=1, column=0, sticky="nsew", padx=(12, 0), pady=(0, 12))
         barra = ctk.CTkScrollbar(tabla, command=self.tabla_pacientes.yview)
         barra.grid(row=1, column=1, sticky="ns", padx=(0, 6), pady=(0, 12))
         self.tabla_pacientes.configure(yscrollcommand=barra.set)
+        self.filas_pacientes = []          # (estado, valores, etiqueta) de la última jornada
         return tabla
+
+    def _preparar_tabla_pacientes(self, resultado):
+        """Convierte cada paciente en una fila legible y actualiza los conteos del filtro."""
+        p = resultado.params
+        h = analisis.hora
+        medico_de = asignar_servidores(resultado.pacientes, "inicio_consulta", "fin_consulta", p.n_medicos)
+        umbral = p.umbral_espera
+        filas, conteo = [], {"Atendido": 0, "Pendiente": 0, "Sin iniciar": 0}
+        for x in sorted(resultado.pacientes, key=lambda x: x.id):
+            estado, etiqueta = analisis.estado_paciente(x, p.duracion)
+            conteo[estado] += 1
+            espera = f"{x.espera_consulta:.1f} min" + ("  ▲" if x.espera_consulta > umbral else "")
+            filas.append((estado, (
+                x.id, h(x.llegada), f"{h(x.inicio_registro)} – {h(x.fin_registro)}", f"{x.espera_admision:.1f} min",
+                f"{h(x.inicio_consulta)} – {h(x.fin_consulta)}", f"Médico {medico_de[x.id] + 1}", espera,
+                f"{x.tiempo_sistema:.0f} min", {"Atendido": "●  Atendido", "Pendiente": "●  Pendiente",
+                                                "Sin iniciar": "●  Sin iniciar"}[estado]), etiqueta))
+        self.filas_pacientes = filas
+        nombres = [f"Todos ({len(filas)})"] + [f"{n}s ({c})" if n != "Sin iniciar" else f"{n} ({c})"
+                                                for n, c in conteo.items()]
+        anterior = self.filtro_pacientes.get().split(" (")[0]
+        self.filtro_pacientes.configure(values=nombres)
+        self.filtro_pacientes.set(next((n for n in nombres if n.startswith(anterior)), nombres[0]))
+        self._llenar_tabla_pacientes()
+
+    def _llenar_tabla_pacientes(self):
+        filtro = self.filtro_pacientes.get().split(" (")[0].rstrip("s")
+        tabla = self.tabla_pacientes
+        tabla.delete(*tabla.get_children())
+        visibles = [f for f in self.filas_pacientes if filtro == "Todo" or f[0] == filtro]
+        for i, (_estado, valores, etiqueta) in enumerate(visibles):
+            tabla.insert("", "end", values=valores, tags=(etiqueta or ("par" if i % 2 else ""),))
 
     def _mostrar_jornada(self, resultado, ind, segundos):
         p = resultado.params
         self.ultima_jornada = (resultado, ind)
+        cierre = analisis.hora(resultado.fin_simulacion)
         self.subtitulo_jornada.configure(
-            text=f"Semilla {resultado.semilla} · {p.n_medicos} médicos · {p.n_ventanillas} ventanilla(s) · "
-                 f"el último paciente sale en el minuto {resultado.fin_simulacion:.0f} (cierre: {p.duracion:g})")
+            text=f"Jornada {resultado.semilla} · {plural(p.n_medicos, 'médico')} · "
+                 f"{plural(p.n_ventanillas, 'ventanilla')} · último paciente: {cierre}")
         umbral = p.umbral_espera
         u = ind["utilizacion_medicos"]
-        t = self.tarjetas
-        t["recibidos"].mostrar(str(ind["recibidos"]), "celeste", f"{ind['recibidos'] / (p.duracion / 60):.1f} / hora")
-        t["atendidos"].mostrar(str(ind["atendidos"]), "verde",
-                               f"{ind['atendidos'] / ind['recibidos']:.0%} del total" if ind["recibidos"] else "")
-        t["pendientes"].mostrar(str(ind["pendientes"]), "naranja" if ind["pendientes"] else "verde",
-                                "al cerrar")
-        t["sin_iniciar_al_cierre"].mostrar(str(ind["sin_iniciar_al_cierre"]),
-                                           "rojo" if ind["sin_iniciar_al_cierre"] else "verde", "en cola al cerrar")
-        t["espera_admision"].mostrar(minutos(ind["espera_admision"]),
-                                     color_por_nivel(ind["espera_admision"], umbral / 2, umbral),
-                                     f"cola máx. {ind['cola_max_admision']}")
-        t["espera_consulta"].mostrar(minutos(ind["espera_consulta"]),
-                                     color_por_nivel(ind["espera_consulta"], umbral / 2, umbral),
-                                     f"cola máx. {ind['cola_max_consulta']}")
-        t["tiempo_sistema"].mostrar(minutos(ind["tiempo_sistema"]), "acento", "llegada → salida")
-        t["utilizacion_medicos"].mostrar(porcentaje(u), "rojo" if u >= analisis.SATURACION else
-                                         ("naranja" if u < analisis.OCIOSO else "verde"),
-                                         f"admisión: {porcentaje(ind['utilizacion_admision'])}")
 
-        for (punto, titulo, texto), (color, encabezado, frase) in zip(self.ideas_jornada,
-                                                                       analisis.lectura_jornada(resultado, ind)):
-            punto.configure(fg_color=C[color])
-            titulo.configure(text=encabezado)
-            texto.configure(text=frase)
+        color, frase = analisis.veredicto(resultado, ind)
+        self.banda_veredicto.configure(fg_color=C[color + "_suave"])
+        self.icono_veredicto.configure(text="●", text_color=C[color])
+        self.texto_veredicto.configure(text=frase)
 
+        k = self.kpis
+        tarde = ind["pendientes"]
+        k["atendidos"].mostrar(str(ind["atendidos"]), None,
+                               f"de {ind['recibidos']} · {plural(tarde, 'terminó', 'terminaron')} después de las "
+                               f"{analisis.hora(p.duracion)}" if tarde else f"de {ind['recibidos']} · todos antes del cierre")
+        espera = ind["espera_consulta"]
+        largas = sum(1 for x in resultado.pacientes if x.espera_consulta > umbral)
+        k["espera"].mostrar(minutos(espera), "rojo" if espera > umbral else None,
+                            (f"promedio · {plural(largas, 'esperó', 'esperaron')} más de {umbral:g} min" if largas
+                             else f"nadie esperó más de {umbral:g} min"),
+                            "naranja" if largas else "verde")
+        nivel = analisis.nivel_utilizacion(u)
+        k["uso"].mostrar(f"{u:.0%}", None if nivel == "verde" else nivel,
+                         f"recepción: {ind['utilizacion_admision']:.0%}")
+        libre = analisis.minutos_libres(resultado, ind)
+        k["libre"].mostrar(analisis.texto_duracion(libre["medicos"]), None,
+                           f"recepción: {analisis.texto_duracion(libre['recepcion'])} libre")
+
+        self._mostrar_indicadores_extra(resultado, ind)
         self._dibujar_graficos(resultado, ind)
-        self.conclusiones_graficos["colas"].configure(text="→ " + analisis.conclusion_colas(resultado))
-        self.conclusiones_graficos["esperas"].configure(text="→ " + analisis.conclusion_esperas(resultado, ind))
-        self.conclusiones_graficos["utilizacion"].configure(text="→ " + analisis.conclusion_utilizacion(ind))
 
-        self.tabla_pacientes.delete(*self.tabla_pacientes.get_children())
-        for x in resultado.pacientes:
-            estado, etiqueta = analisis.estado_paciente(x, p.duracion)
-            numeros = (x.llegada, x.inicio_registro, x.fin_registro, x.espera_admision,
-                       x.inicio_consulta, x.fin_consulta, x.espera_consulta, x.tiempo_sistema)
-            self.tabla_pacientes.insert("", "end", values=[x.id] + [f"{v:.2f}" for v in numeros] + [estado],
-                                        tags=(etiqueta,))
-        self.mostrar_estado(f"Jornada simulada en {segundos:.2f} s · {ind['recibidos']} pacientes.")
+        self._preparar_tabla_pacientes(resultado)
+        self.mostrar_estado(f"Jornada simulada: {ind['recibidos']} pacientes (semilla {resultado.semilla}).",
+                            pagina="jornada")
+
+    def _mostrar_indicadores_extra(self, resultado, ind):
+        """Fila 2: el resto de indicadores que pide el enunciado (recibidos, espera en admisión,
+        tiempo en el sistema, cola máxima y pendientes al cierre)."""
+        p = resultado.params
+        pac = resultado.pacientes
+        usual = p.duracion / p.media_entre_llegadas
+        f = self.franja_extras
+        f.mostrar("recibidos", str(ind["recibidos"]), f"lo usual: {usual:.0f}")
+        f.mostrar("espera_adm", minutos(ind["espera_admision"]),
+                  f"máx. {max((x.espera_admision for x in pac), default=0):.0f} min")
+        f.mostrar("sistema", f"{ind['tiempo_sistema']:.0f} min",
+                  f"máx. {max((x.tiempo_sistema for x in pac), default=0):.0f} min")
+        f.mostrar("cola", f"{ind['cola_max_consulta']} pacientes",
+                  f"para el médico · recepción: {ind['cola_max_admision']}")
+        f.mostrar("pendientes", str(ind["pendientes"]), f"sin iniciar consulta: {ind['sin_iniciar_al_cierre']}",
+                  "naranja" if ind["pendientes"] else None)
 
     def _exportar_jornada(self):
         """Dos CSV: la tabla de eventos (un paciente por fila) y los indicadores de la jornada."""
@@ -773,11 +893,23 @@ class AppClinica:
 
     def _dibujar_graficos(self, resultado, ind):
         """Los 3 gráficos obligatorios de la jornada (la lógica de dibujo está en graficos.py)."""
+        for _figura, lienzo in self.figuras.values():
+            lienzo.detener_animacion()                 # no seguir animando piezas que se van a borrar
+        graficos.dibujar_agenda(self.figuras["agenda"][0], resultado, ind)
         graficos.dibujar_colas(self.figuras["colas"][0], resultado)
         graficos.dibujar_esperas(self.figuras["esperas"][0], resultado, ind)
-        graficos.dibujar_utilizacion(self.figuras["utilizacion"][0], resultado, ind)
-        for _figura, lienzo in self.figuras.values():
-            lienzo.draw_idle()
+        if self.pagina_actual == "jornada":
+            self._animar_jornada()
+        else:
+            for _figura, lienzo in self.figuras.values():
+                lienzo.draw_idle()
+
+    def _animar_jornada(self):
+        """Los 3 gráficos se construyen de izquierda a derecha, uno tras otro (≈ 0,8 s en total)."""
+        self.globo.ocultar()
+        for i, clave in enumerate(("agenda", "colas", "esperas")):
+            lienzo = self.figuras[clave][1]
+            self.root.after(i * 120, lienzo.animar)
 
     # ======================================================================= #
     #  Monte Carlo (gráfico 4 + tabla de estadísticas)
@@ -811,10 +943,9 @@ class AppClinica:
         ctk.CTkLabel(cabecera, text="Gráfico 4 · Histograma de Monte Carlo", font=fuente(13, "bold"),
                      text_color=C["texto"]).pack(side="left")
         nombres = [n for _, n in self.MC_INDICADORES]
-        self.selector_mc = ctk.CTkSegmentedButton(cabecera, values=nombres, font=fuente(12), height=28,
-                                                  selected_color=C["acento"], selected_hover_color=C["acento"],
-                                                  unselected_color=C["control"], unselected_hover_color=C["control_hover"],
-                                                  text_color=C["texto"], command=lambda _v: self._dibujar_histograma())
+        self.selector_mc = ctk.CTkSegmentedButton(cabecera, values=nombres, font=fuente(12), height=30,
+                                                  command=lambda _v: self._dibujar_histograma(),
+                                                  **estilo_segmentado())
         self.selector_mc.set(nombres[0])
         self.selector_mc.pack(side="right")
         self.figura_mc = graficos.nueva_figura()
@@ -915,7 +1046,7 @@ class AppClinica:
             valores = [formato(s[k]) for k in ("media", "mediana", "desviacion", "minimo", "maximo", "p5", "p95")]
             self.tabla_mc.insert("", "end", values=[nombre] + valores,
                                  tags=("probabilidad",) if clave in INDICADORES_BINARIOS else ())
-        self.mostrar_estado(f"Monte Carlo listo: {n} jornadas en {segundos:.1f} s.")
+        self.mostrar_estado(f"Monte Carlo listo: {n} jornadas en {segundos:.1f} s.", pagina="montecarlo")
 
     def _dibujar_histograma(self):
         if self.ultimo_mc is None:
@@ -1126,7 +1257,7 @@ class AppClinica:
                 difs.append(f"{signo}{valor}{' *' if d['significativa'] else ''}")
             self.tabla_esc.insert("", "end", values=[nombre_fila] + medias + difs,
                                   tags=("probabilidad",) if clave in INDICADORES_BINARIOS else ())
-        self.mostrar_estado(f"Escenarios listos: 3 × {n} jornadas en {segundos:.1f} s")
+        self.mostrar_estado(f"Escenarios listos: 3 × {n} jornadas en {segundos:.1f} s", pagina="escenarios")
 
     def _exportar_escenarios(self):
         if self.ultimos_escenarios is None:
@@ -1344,7 +1475,7 @@ class AppClinica:
                 f"{fmt(f['clave'], f['p95_excel'], 2)} / {fmt(f['clave'], f['p95_python'], 2)}",
                 f["veredicto"]))
         self.mostrar_estado(f"Validación lista en {segundos:.1f} s · Comparable: |z| ≤ 1,96 · "
-                            "Aceptable: |z| ≤ 3 · por azar 1 de cada 20 puede salir del rango")
+                            "Aceptable: |z| ≤ 3 · por azar 1 de cada 20 puede salir del rango", pagina="validacion")
 
     def _exportar_validacion(self):
         if self.ultima_validacion is None:
@@ -1380,13 +1511,51 @@ class AppClinica:
             self.chips["carga"].colorear("rojo")
             return
         c_min, c_moda, c_max = p.consulta_triangular
-        self.chips["jornada"].configure(text=f"Jornada {p.duracion:g} min")
-        self.chips["llegadas"].configure(text=f"{60 / p.media_entre_llegadas:.1f} pac/h")
+        horas = p.duracion / 60
+        por_hora = 60 / p.media_entre_llegadas
+        self.chips["jornada"].configure(text=f"Jornada {horas:g} h" if horas == int(horas)
+                                        else f"Jornada {p.duracion:g} min")
+        self.chips["llegadas"].configure(text=f"{por_hora:g} pacientes/h" if por_hora == int(por_hora)
+                                         else f"{por_hora:.1f} pacientes/h")
         self.chips["registro"].configure(text=f"Registro {p.registro_min:g}–{p.registro_max:g} min")
-        self.chips["consulta"].configure(text=f"Consulta {c_min:g}/{c_moda:g}/{c_max:g} min")
+        self.chips["consulta"].configure(text=f"Consulta {c_min:g}–{c_max:g} min")
         carga = p.carga_teorica()
-        self.chips["carga"].configure(text=f"Carga médicos {carga['medicos']:.0%}")
-        self.chips["carga"].colorear(color_por_nivel(carga["medicos"], 0.8, 1.0))
+        nivel = color_por_nivel(carga["medicos"], 0.8, 1.0)
+        self.chips["carga"].configure(text=f"Ocupación prevista {carga['medicos']:.0%}")
+        self.chips["carga"].colorear(None if nivel == "verde" else nivel)   # el verde parecía "todo bien"
+
+        # Lo que explica cada chip al pasar el mouse
+        lectura = {"verde": "Normal: los médicos tienen margen en un día promedio.",
+                   "naranja": "Alta: en días con más pacientes se formarán colas largas.",
+                   "rojo": "Saturada: los médicos no alcanzan; la cola crece todo el día."}[nivel]
+        self.contenido_chips = {
+            "jornada": {"encabezado": "HORARIO DE ATENCIÓN", "color": C["acento"],
+                        "valor": f"{analisis.hora(0)} – {analisis.hora(p.duracion)}",
+                        "filas": [("Duración", f"{p.duracion:g} min")],
+                        "nota": "Al cierre no entran más pacientes; los que ya están terminan su atención."},
+            "llegadas": {"encabezado": "LLEGADA DE PACIENTES", "color": C["acento"],
+                         "valor": f"1 cada {p.media_entre_llegadas:g} min",
+                         "filas": [("Promedio por hora", f"{por_hora:.1f}"),
+                                   ("Esperados en el día", f"≈ {p.duracion / p.media_entre_llegadas:.0f}"),
+                                   ("Distribución", "Exponencial")],
+                         "nota": "Es un promedio: unos días llegan más y otros menos."},
+            "registro": {"encabezado": "REGISTRO EN RECEPCIÓN", "color": C["acento"],
+                         "valor": f"Entre {p.registro_min:g} y {p.registro_max:g} min",
+                         "filas": [("Promedio", f"{p.media_registro:g} min"), ("Distribución", "Uniforme"),
+                                   ("Ventanillas", str(p.n_ventanillas))]},
+            "consulta": {"encabezado": "CONSULTA MÉDICA", "color": C["naranja"],
+                         "valor": f"Lo más común: {c_moda:g} min",
+                         "filas": [("Mínimo", f"{c_min:g} min"), ("Máximo", f"{c_max:g} min"),
+                                   ("Promedio", f"{p.media_consulta:.1f} min"), ("Distribución", "Triangular")]},
+            "carga": {"encabezado": "OCUPACIÓN PREVISTA (CÁLCULO TEÓRICO)", "color": C[nivel],
+                      "valor": f"{carga['medicos']:.0%} de los médicos",
+                      "filas": [("Fórmula", "pacientes/h × consulta ÷ médicos"),
+                                ("Recepción", f"{carga['admision']:.0%}"), ("Médicos", str(p.n_medicos))],
+                      "nota": lectura + " Es un cálculo con promedios, no lo que pasó un día: la simulación "
+                              "suele dar algo menos (la clínica abre vacía y lo hecho después del cierre "
+                              "no cuenta).",
+                      "color_nota": {"verde": "verde", "naranja": "naranja", "rojo": "rojo"}[nivel]},
+        }
 
         for clave, (barra, valor) in self.barras_carga.items():
             color = C[color_por_nivel(carga[clave], 0.8, 1.0)]
