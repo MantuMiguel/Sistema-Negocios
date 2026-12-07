@@ -101,6 +101,56 @@ def extraer_datos_excel(ruta_xlsx, ruta_json=None, hoja_jornada="Jornada Ejemplo
     return datos
 
 
+def revisar_datos_excel(datos):
+    """(errores, avisos) del JSON recién extraído. Un error impide usarlo; un aviso solo se informa."""
+    errores, avisos = [], []
+    faltan = [k for k in ORDEN_PARAMETROS if not isinstance(datos["parametros"].get(k), (int, float))]
+    if faltan:
+        errores.append(f"la hoja Parámetros no tiene valores numéricos en: {', '.join(faltan)}")
+    j = datos["jornada"]
+    if not j["llegada"]:
+        errores.append("la hoja «Jornada Ejemplo» no tiene pacientes")
+    elif j["dentro"][-1] == 1:
+        errores.append(f"la tabla de «Jornada Ejemplo» se corta: el paciente {len(j['llegada'])} (el último) "
+                       "todavía llega dentro de la jornada; agrega más filas")
+    faltan = [ETIQUETAS[k] for k in ORDEN_BLOQUE_EXCEL if k not in datos["yasai"]["indicadores"]]
+    if faltan:
+        errores.append(f"a la salida de YASAI le faltan: {', '.join(faltan)}")
+    muestra = datos["yasai"]["muestra"] or 0
+    if muestra < 500:
+        avisos.append(f"YASAI corrió {muestra} jornadas: el enunciado pide al menos 500")
+    recibidos = datos["yasai"]["indicadores"].get("recibidos", {})
+    if recibidos.get("maximo") and recibidos["maximo"] >= len(j["llegada"]):
+        avisos.append(f"en algún día de YASAI llegaron {recibidos['maximo']} pacientes y la tabla tiene "
+                      f"{len(j['llegada'])} filas: esos días se cortan en el Excel")
+    return errores, avisos
+
+
+def importar_excel(ruta_xlsx, ruta_json=None):
+    """Extrae un Excel nuevo y, si está bien, reemplaza el JSON (el anterior queda como copia).
+
+    Devuelve (datos, avisos). Lanza ValueError con el motivo si el Excel no sirve: el JSON actual no se toca.
+    """
+    destino = ruta_json or RUTA_DATOS
+    temporal = destino + ".nuevo"
+    try:
+        try:
+            datos = extraer_datos_excel(ruta_xlsx, temporal)
+        except (KeyError, StopIteration) as error:
+            raise ValueError(f"no tiene el formato esperado (hojas Parámetros, Jornada Ejemplo y "
+                             f"Simulation Output): {error}") from error
+        errores, avisos = revisar_datos_excel(datos)
+        if errores:
+            raise ValueError("; ".join(errores))
+        if os.path.exists(destino):
+            os.replace(destino, os.path.splitext(destino)[0] + " (anterior).json")
+        os.replace(temporal, destino)
+        return datos, avisos
+    finally:
+        if os.path.exists(temporal):
+            os.remove(temporal)
+
+
 def parametros_del_excel(datos):
     p = dict(datos["parametros"])
     p["n_medicos"] = int(p["n_medicos"])

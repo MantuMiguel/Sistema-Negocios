@@ -10,6 +10,7 @@ import time
 
 import matplotlib
 from matplotlib.figure import Figure
+from matplotlib.patches import Rectangle
 from matplotlib.transforms import Bbox
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.ticker import MaxNLocator, PercentFormatter
@@ -17,6 +18,7 @@ from matplotlib.ticker import MaxNLocator, PercentFormatter
 from estilo import C
 from vivo import asignar_servidores
 import analisis
+import montecarlo
 
 FUENTE = 9
 
@@ -73,7 +75,8 @@ class LienzoSuave(FigureCanvasTkAgg):
         self.globo = None                  # estilo.Globo de la ventana (lo asigna la app)
         self._animacion = None
         self._piezas = None
-        self.al_clic = None                # función de la app: qué hacer al hacer clic (ver activar_clic)
+        self.al_clic = None
+        self.al_redimensionar = None                # función de la app: qué hacer al hacer clic (ver activar_clic)
         self._cursor = ""
         self.mpl_connect("motion_notify_event", self._al_mover)
         self.mpl_connect("button_press_event", self._al_presionar)
@@ -90,25 +93,35 @@ class LienzoSuave(FigureCanvasTkAgg):
             self.get_tk_widget().configure(cursor=cursor)
 
     def _al_presionar(self, evento):
-        datos = getattr(self.figure, "_clic", None)
-        if self.al_clic is None or not datos or evento.inaxes is not datos[0] or evento.xdata is None:
+        funcion = self._funcion_de(getattr(self.figure, "_clic", None), evento.inaxes)
+        if self.al_clic is None or funcion is None or evento.xdata is None:
             return
-        elegido = datos[1](evento.xdata, evento.ydata)
+        elegido = funcion(evento.xdata, evento.ydata)
         if elegido is not None:
             self._ocultar_globo()
             self.al_clic(elegido)
 
+    @staticmethod
+    def _funcion_de(datos, ax):
+        """fig._hover / fig._clic: (ax, función) o una lista de ellos (gráficos con varios paneles)."""
+        if not datos or ax is None:
+            return None
+        for eje, funcion in (datos if isinstance(datos, list) else [datos]):
+            if eje is ax:
+                return funcion
+        return None
+
     def _al_mover(self, evento):
-        datos = getattr(self.figure, "_hover", None)
-        if self.globo is None or not datos or evento.inaxes is not datos[0]:
+        funcion = self._funcion_de(getattr(self.figure, "_hover", None), evento.inaxes)
+        if self.globo is None or funcion is None:
             self._ocultar_globo()
             return
-        contenido = datos[1](evento.xdata, evento.ydata)
+        contenido = funcion(evento.xdata, evento.ydata)
         if contenido is None:
             self._ocultar_globo()
             return
-        clic = getattr(self.figure, "_clic", None)
-        self._poner_cursor("hand2" if clic and self.al_clic and clic[1](evento.xdata, evento.ydata) is not None
+        clic = self._funcion_de(getattr(self.figure, "_clic", None), evento.inaxes)
+        self._poner_cursor("hand2" if clic and self.al_clic and clic(evento.xdata, evento.ydata) is not None
                            else "")
         widget = self.get_tk_widget()
         tk_evento = getattr(evento, "guiEvent", None)
@@ -261,6 +274,8 @@ class LienzoSuave(FigureCanvasTkAgg):
         self._tamano = tamano
         self.detener_animacion()                       # un cambio de tamaño termina la animación
         super().resize(evento)
+        if self.al_redimensionar:                      # gráficos con márgenes en píxeles: se rehacen
+            self.al_redimensionar()
 
 
 def nueva_figura():
@@ -268,8 +283,16 @@ def nueva_figura():
 
 
 def activar_hover(fig, ax, funcion):
-    """funcion(x, y) -> dict para el globo, o None. La usa LienzoSuave al mover el mouse."""
-    fig._hover = (ax, funcion)
+    """funcion(x, y) -> dict para el globo, o None. La usa LienzoSuave al mover el mouse.
+
+    Si la figura ya tiene un hover en OTRO panel, se agregan los dos (gráficos con varios paneles).
+    """
+    previo = getattr(fig, "_hover", None)
+    if not previo:
+        fig._hover = (ax, funcion)
+        return
+    lista = previo if isinstance(previo, list) else [previo]
+    fig._hover = [(eje, f) for eje, f in lista if eje is not ax] + [(ax, funcion)]
 
 
 def activar_clic(fig, ax, funcion):
@@ -778,42 +801,221 @@ def dibujar_histograma(fig, replicas, clave, params, resumen):
 COLORES_ESCENARIO = ("#8E8E93", "#0A84FF", "#34C759")     # actual (gris), +1 médico, consulta más corta
 
 
-def dibujar_escenarios(fig, resultados, umbral):
-    """4 paneles con la media de cada escenario (mismas semillas): espera, riesgo, utilización y pendientes.
-
-    En la espera se dibuja el intervalo de confianza al 95 % de la media como bigote.
-    """
-    fig.clear()
+def dibujar_escenarios(fig, resultados, umbral, recomendada=None):
+    """Gráfico 5: las 3 alternativas (mismos días simulados en todas). Ver dibujar_alternativas."""
     nombres = list(resultados)
-    paneles = (("espera_consulta", "Espera prom. consulta (min)", 1, "{:.1f}"),
-               ("espera_mayor_umbral", f"P(espera > {umbral:g} min)", 100, "{:.1f} %"),
-               ("utilizacion_medicos", "Utilización médicos", 100, "{:.0f} %"),
-               ("pendientes", "Pendientes al cierre", 1, "{:.1f}"))
-    ejes = fig.subplots(1, len(paneles))
-    for ax, (clave, titulo, escala, formato) in zip(ejes, paneles):
-        ax.set_facecolor(C["tarjeta"])
-        medias = [resultados[n]["resumen"][clave]["media"] * escala for n in nombres]
-        errores = None
-        if clave == "espera_consulta":
-            errores = [(resultados[n]["resumen"][clave]["ic95_sup"] - resultados[n]["resumen"][clave]["media"])
-                       * escala for n in nombres]
-        posiciones = range(len(nombres))
-        ax.bar(posiciones, medias, color=COLORES_ESCENARIO[:len(nombres)], width=0.62, yerr=errores,
-               capsize=4, error_kw={"elinewidth": 1, "ecolor": C["texto2"]})
-        tope = max(medias) if medias and max(medias) > 0 else 1      # evita un eje 0–0
-        for x, v in zip(posiciones, medias):
-            ax.text(x, v + tope * 0.04 + (errores[x] if errores else 0), formato.format(v), ha="center",
-                    va="bottom", fontsize=FUENTE, fontweight="bold", color=C["texto"])
-        if clave == "utilizacion_medicos":
-            ax.axhline(85, color=C["rojo"], linestyle=":", linewidth=1)          # saturación orientativa
-        ax.set_ylim(0, tope * 1.3 + (max(errores) if errores else 0))
-        ax.set_xticks(list(posiciones))
-        ax.set_xticklabels([n.split(" (")[0].replace("Consulta ", "Consulta\n") for n in nombres],
-                           fontsize=FUENTE - 1)
-        ax.set_title(titulo, fontsize=FUENTE, color=C["texto"], pad=6)
-        ax.grid(axis="x", visible=False)
-        ax.tick_params(axis="y", labelsize=FUENTE - 1)
+    filas = [{"nombre": n, "corto": n.split(" (")[0], "color": COLORES_ESCENARIO[i % 3], "resultado": resultados[n],
+              "base": i == 0} for i, n in enumerate(nombres)]
+    dibujar_alternativas(fig, filas, umbral, recomendada)
 
+
+GRIS_MEDICOS = "#AEAEB2"
+
+
+COLOR_ESTADO = {"verde": ("verde_suave", "#248A3D"), "naranja": ("naranja_suave", "#C93400"),
+                "rojo": ("rojo_suave", "#D70015")}
+
+
+def dibujar_personal(fig, barrido, recomendado, actual):
+    """«¿Cuánto personal?»: matriz ventanillas (filas) × médicos (columnas) con los mismos días simulados.
+
+    Cada celda muestra la espera total promedio (recepción + médico) y su color dice si cumple la meta
+    (verde), si cumple pero sobra personal (naranja) o si no cumple (rojo). La respuesta va con borde azul.
+    """
+    fig._hover = None
+    fig.clear()
+    fig.set_layout_engine("none")
+    ventanillas = sorted({v for v, _m in barrido})
+    medicos = sorted({m for _v, m in barrido})
+    umbral = next(iter(barrido.values()))["params"].umbral_espera
+    datos = {k: analisis.datos_escenario(r) for k, r in barrido.items()}
+    ancho, alto = fig.get_size_inches() * fig.dpi
+    ax = fig.add_axes([0.12, min(0.3, 10 / max(alto, 1)), 0.87, 1 - min(0.3, 10 / max(alto, 1)) - min(0.4, 62 / max(alto, 1))])
+    ax.set_facecolor(C["tarjeta"])
+    for (v, m), d in datos.items():
+        x, y = medicos.index(m), ventanillas.index(v)
+        color, texto = analisis.estado_personal(d, umbral)
+        suave, fuerte = COLOR_ESTADO[color]
+        es_rec = (v, m) == recomendado
+        celda = Rectangle((x - 0.46, y - 0.42), 0.92, 0.84, facecolor=C[suave], zorder=1,
+                          edgecolor=C["acento"] if es_rec else "none", linewidth=2.5 if es_rec else 0)
+        celda._anim = "crecer"
+        ax.add_patch(celda)
+        total = d["total"]
+        ax.text(x, y - 0.08, f"{total:.1f} min" if total < 10 else f"{total:.0f} min", ha="center", va="center",
+                fontsize=FUENTE + 4, fontweight="bold", color=fuerte, zorder=3)
+        ax.text(x, y + 0.2, "Respuesta" if es_rec else texto, ha="center", va="center", fontsize=FUENTE - 1,
+                fontweight="bold" if es_rec else "normal", color=C["acento"] if es_rec else fuerte, zorder=3)
+        if (v, m) == actual:
+            ax.text(x - 0.42, y - 0.36, "hoy", ha="left", va="top", fontsize=FUENTE - 2, color=C["texto2"],
+                    zorder=3, bbox=dict(boxstyle="round,pad=0.25", facecolor=C["tarjeta"], edgecolor="none"))
+    ax.set_xlim(-0.5, len(medicos) - 0.5)
+    ax.set_ylim(len(ventanillas) - 0.5, -0.5)
+    ax.xaxis.tick_top()
+    ax.set_xticks(range(len(medicos)), [f"{m} médico" + ("s" if m != 1 else "") for m in medicos], fontsize=FUENTE)
+    ax.set_yticks(range(len(ventanillas)), [f"{v} ventanilla" + ("s" if v != 1 else "") for v in ventanillas],
+                  fontsize=FUENTE)
+    ax.tick_params(length=0, pad=6, colors=C["texto2"])
+    ax.grid(False)
+    for lado in ("left", "bottom", "top", "right"):
+        ax.spines[lado].set_visible(False)
+    ax.set_title("Espera total promedio (recepción + médico)",
+                 fontsize=FUENTE, color=C["texto"], pad=24, loc="left")
+    ax.set_title("verde: cumple · naranja: sobra personal · rojo: no cumple",
+                 fontsize=FUENTE - 2, color=C["texto3"], pad=24, loc="right")
+    try:                                          # margen izquierdo justo para «3 ventanillas»
+        render = fig.canvas.get_renderer()
+        largo = max(t.get_window_extent(render).width for t in ax.get_yticklabels())
+        izq = min(0.3, (largo + 16) / max(ancho, 1))
+        pos = ax.get_position()
+        ax.set_position([izq, pos.y0, 0.99 - izq, pos.height])
+    except Exception:
+        pass
+
+    def hover(x, y):
+        i, j = int(round(x)), int(round(y))
+        if not (0 <= i < len(medicos) and 0 <= j < len(ventanillas)) or abs(x - i) > 0.46 or abs(y - j) > 0.42:
+            return None
+        k = (ventanillas[j], medicos[i])
+        if k not in datos:
+            return None
+        d = datos[k]
+        color, texto = analisis.estado_personal(d, umbral)
+        filas = [("Espera en recepción", f"{d['espera_adm']:.1f} min"),
+                 ("Espera por el médico", f"{d['espera']:.1f} min"),
+                 (f"Días > {umbral:g} min (médico)", f"{d['p_mala']:.1%}"),
+                 ("Recepción ocupada", f"{d['uso_adm']:.0%}"),
+                 ("Médicos ocupados", f"{d['uso']:.0%}"),
+                 ("Pendientes al cierre", f"{d['pend']:.1f}")]
+        nota = "La respuesta: mira «¿Por qué?» arriba" if k == recomendado else texto.capitalize()
+        return {"encabezado": analisis.nombre_personal(*k).upper() + (" (HOY)" if k == actual else ""),
+                "valor": f"{d['total']:.1f} min de espera total", "color": COLOR_ESTADO[color][1],
+                "filas": filas, "nota": nota, "color_nota": "acento" if k == recomendado else color}
+
+    activar_hover(fig, ax, hover)
+
+
+def dibujar_alternativas(fig, filas, umbral, recomendada=None, etiqueta="Recomendada"):
+    """Dos paneles con una fila por alternativa (arriba la base):
+
+    1) ¿Cuánto espera el paciente?: barra con la espera promedio, la línea roja de la meta y, debajo
+       del número, cada cuántos días se pasa de la meta.
+    2) ¿Se aprovecha a los médicos?: % del día atendiendo, sobre la franja verde 50–85 % (zona eficiente).
+    La recomendada lleva el nombre en azul y debajo «Recomendada» (o «Respuesta» en «¿Cuántos médicos?»).
+    """
+    fig._hover = None
+    fig.clear()
+    fig.set_layout_engine("none")                # márgenes fijos: mucho más rápido que "constrained"
+    n = len(filas)
+    ancho, alto = fig.get_size_inches() * fig.dpi
+    margenes = dict(left=0.2, right=0.99, bottom=min(0.3, 22 / max(alto, 1)),
+                    top=1 - min(0.3, 30 / max(alto, 1)), wspace=0.1)
+    ax_e, ax_u = fig.subplots(1, 2, gridspec_kw=margenes)
+    datos = [analisis.datos_escenario(f["resultado"]) for f in filas]
+    esperas = [f["resultado"]["resumen"]["espera_consulta"] for f in filas]
+    base = next((f for f in filas if f["base"]), filas[0])
+    alto_barra = 0.5 if n <= 3 else 0.42
+
+    # ---- Panel 1: espera promedio contra la meta ----
+    tope = max(max(d["espera"] for d in datos), umbral) * 1.15
+    tope = min(tope, umbral * 2.5)                # un caso extremo (p. ej. 1 médico) no aplasta al resto
+    for y, (f, d) in enumerate(zip(filas, datos)):
+        cortada = d["espera"] > tope
+        barra = ax_e.barh(y, min(d["espera"], tope), height=alto_barra, color=f["color"], zorder=2)[0]
+        barra._anim = "crecer"
+        x = min(d["espera"], tope)
+        if cortada:                                # se sale de la escala: el número va dentro de la barra
+            ax_e.annotate(f"{d['espera']:.0f} min ›", (x, y), xytext=(-6, 0), textcoords="offset points",
+                          ha="right", va="center", fontsize=FUENTE, fontweight="bold", color="white")
+            continue
+        fondo = dict(boxstyle="square,pad=0.1", facecolor=C["tarjeta"], edgecolor="none")
+        ax_e.annotate(f"{d['espera']:.1f} min", (x, y), xytext=(6, 5), textcoords="offset points", ha="left",
+                      va="center", fontsize=FUENTE, fontweight="bold", bbox=fondo, zorder=5,
+                      color=C["rojo"] if d["espera"] > umbral else C["texto"])
+        dias = analisis.frecuencia_dias(d["p_mala"])
+        ax_e.annotate(f"{dias} pasa de {umbral:g} min", (x, y), xytext=(6, -7), textcoords="offset points",
+                      ha="left", va="center", fontsize=FUENTE - 2, bbox=fondo, zorder=5,
+                      color=C["naranja"] if d["p_mala"] >= analisis.CASI_NUNCA else C["texto3"])
+    meta = ax_e.axvline(umbral, color=C["rojo"], linestyle=(0, (2, 2)), linewidth=1, zorder=1)
+    meta._anim = "fondo"
+    ax_e.annotate(f"meta {umbral:g} min", (umbral, 0), xycoords=("data", "axes fraction"), xytext=(3, 2),
+                  textcoords="offset points", ha="left", va="bottom", fontsize=FUENTE - 2, color=C["rojo"])
+    ax_e.set_xlim(0, tope * 1.45)                 # aire a la derecha para los textos
+    ax_e.set_title("¿Cuánto espera el paciente?", fontsize=FUENTE, color=C["texto"], pad=8,
+                   loc="left")
+
+    # ---- Panel 2: médicos ocupados con la zona eficiente ----
+    zona = ax_u.axvspan(analisis.OCIOSO * 100, analisis.SATURACION * 100, color="#34C759", alpha=0.10,
+                        linewidth=0, zorder=0)
+    zona._anim = "fondo"
+    ax_u.annotate(f"zona eficiente ({analisis.OCIOSO:.0%}–{analisis.SATURACION:.0%})",
+                  ((analisis.OCIOSO + analisis.SATURACION) * 50, 0), xycoords=("data", "axes fraction"),
+                  xytext=(0, 2), textcoords="offset points", ha="center", va="bottom", fontsize=FUENTE - 2,
+                  color="#248A3D")
+    for y, (f, d) in enumerate(zip(filas, datos)):
+        u = d["uso"] * 100
+        barra = ax_u.barh(y, u, height=alto_barra, color=f["color"], zorder=2)[0]
+        barra._anim = "crecer"
+        aviso, color = (("sobra personal", C["naranja"]) if d["uso"] < analisis.OCIOSO else
+                        ("sin margen", C["rojo"]) if d["uso"] >= analisis.SATURACION else ("", C["texto"]))
+        ax_u.annotate(f"{u:.0f}%" + (f"  {aviso}" if aviso else ""), (u, y), xytext=(6, 0),
+                      textcoords="offset points", ha="left", va="center", fontsize=FUENTE, fontweight="bold",
+                      color=color)
+    ax_u.set_xlim(0, 175)                         # aire a la derecha para «95%  sin margen»
+    ax_u.set_title("¿Se aprovecha a los médicos?", fontsize=FUENTE, color=C["texto"],
+                   pad=8, loc="left")
+
+    for ax in (ax_e, ax_u):
+        ax.set_facecolor(C["tarjeta"])
+        ax.set_ylim(n - 0.4, -0.6)                   # la primera alternativa arriba
+        ax.set_xticks([])
+        ax.grid(False)
+        for lado in ("left", "bottom", "top", "right"):
+            ax.spines[lado].set_visible(False)
+    ax_e.set_yticks(range(n), [f["nombre"] + (f"\n{etiqueta}" if f["nombre"] == recomendada else "")
+                               for f in filas], fontsize=FUENTE)
+    for etiqueta, f in zip(ax_e.get_yticklabels(), filas):
+        if f["nombre"] == recomendada:          # (la fuente de los gráficos no trae la estrella ★)
+            etiqueta.set_color(C["acento"])
+            etiqueta.set_fontweight("bold")
+        else:
+            etiqueta.set_color(C["texto2"])
+    ax_e.tick_params(axis="y", length=0, pad=10)
+    ax_u.set_yticks([])
+    try:                                          # margen izquierdo justo para el nombre más largo
+        render = fig.canvas.get_renderer()
+        largo = max(t.get_window_extent(render).width for t in ax_e.get_yticklabels())
+        ax_e.get_gridspec().update(left=min(0.35, (largo + 18) / max(ancho, 1)))
+        for ax in (ax_e, ax_u):
+            ax.set_position(ax.get_subplotspec().get_position(fig))
+    except Exception:
+        pass
+
+    def hover(_x, y):
+        k = int(round(y))
+        if not 0 <= k < n or abs(y - k) > 0.45:
+            return None
+        f, d, e = filas[k], datos[k], esperas[k]
+        filas_globo = [("9 de cada 10 días", f"{e['p5']:.1f} a {e['p95']:.1f} min"),
+                       (f"Días con espera > {umbral:g} min", f"{d['p_mala']:.1%}"),
+                       ("Médicos ocupados", f"{d['uso']:.0%}"),
+                       ("Horas libres al día", f"{d['libres']:.1f} h")]
+        nota, color_nota = None, "acento"
+        if f is base:
+            nota = "Base de comparación"
+        else:
+            dif = montecarlo.diferencia_pareada(f["resultado"]["replicas"], base["resultado"]["replicas"],
+                                                "espera_consulta")
+            filas_globo.insert(0, (f"Espera vs {base['corto']}", analisis.texto_cambio(dif, "min")))
+            nota, color_nota = (("El cambio es real: no es por azar", "verde") if dif["significativa"] else
+                                ("Podría ser azar: no hay diferencia clara", "naranja"))
+        if f["nombre"] == recomendada:
+            nota, color_nota = "La elegida: mira «¿Por qué?» arriba", "acento"
+        return {"encabezado": f["nombre"].upper(), "valor": f"{e['media']:.1f} min de espera promedio",
+                "color": f["color"], "filas": filas_globo, "nota": nota, "color_nota": color_nota}
+
+    activar_hover(fig, ax_e, hover)
+    activar_hover(fig, ax_u, hover)
 
 
 COLORES_VEREDICTO = {"Comparable": "#34C759", "Aceptable": "#FF9500", "Diferente": "#FF3B30"}

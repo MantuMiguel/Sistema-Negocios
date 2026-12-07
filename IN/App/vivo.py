@@ -45,13 +45,25 @@ FILA_ZIGZAG = ((5.8, 4.9), (1.4, 4.9), (1.4, 5.8), (5.8, 5.8), (5.8, 6.7), (1.4,
 ENTRADA_FILA, SALIDA_FILA = (1.4, 8.4), (5.8, 4.0)
 ESPACIO_FILA = 0.75
 COLOR_TURNO = "#FFC93C"
-SILLAS_POR_FILA, FILAS_SILLAS = 7, 4
+SILLAS_POR_FILA, FILAS_SILLAS = 7, 4   # sala "base": 28 sillas (la de 2 médicos con 5 pacientes/h)
+SILLAS_FILA_MIN, SILLAS_FILA_MAX = 4, 14    # la sala se achica o se agranda según la jornada
+SEPARACION_SILLAS = 1.1
 ESCALA_PERSONA = 1.3            # tamaño de las personas respecto de la baldosa
 
 COLOR_ESTADO = {"cola_adm": C["celeste"], "registro": C["acento"], "sala": C["naranja"],
                 "sala_larga": C["rojo"], "consulta": C["verde"], "salida": "#8E8E93"}
 PIELES = ("#F2C9A8", "#DDA67E", "#B67E58", "#8C5B3D")
 PELOS = ("#2B2B2B", "#5A3825", "#9C5B2E", "#1C1C1C", "#C9A26B")
+
+
+def sillas_por_fila(cola_maxima):
+    """Sillas por fila de la sala (4 filas) para que se sienten todos los que esperan a la vez.
+
+    cola_maxima = el máximo de pacientes esperando al médico en la jornada (lo registra SimPy).
+    Se deja un poco de margen; si aún así no alcanza (más de 56), los demás esperan de pie.
+    """
+    necesarias = math.ceil((cola_maxima + 2) / FILAS_SILLAS)
+    return max(SILLAS_FILA_MIN, min(SILLAS_FILA_MAX, necesarias))
 
 
 def _rgb(color):
@@ -153,8 +165,10 @@ class BotonCanvas:
 class VistaEnVivo(tk.Canvas):
 
     def __init__(self, master, al_ver_dashboard=None, al_otra_jornada=None, al_parametros=None,
-                 al_cambiar_recurso=None):
+                 al_cambiar_recurso=None, al_quitar_escenario=None):
         super().__init__(master, highlightthickness=0, bd=0, bg=C["fondo"])
+        self.al_quitar_escenario = al_quitar_escenario
+        self.escenario = None            # nombre del escenario aplicado (desde Escenarios) o None
         self.al_ver_dashboard = al_ver_dashboard
         self.al_otra_jornada = al_otra_jornada
         self.al_parametros = al_parametros
@@ -200,6 +214,7 @@ class VistaEnVivo(tk.Canvas):
         # (contarla cuadro a cuadro fallaría a velocidad alta: se saltaría picos cortos).
         self._minutos_serie = [fila[0] for fila in resultado.serie_colas]
         self._cola_max_hasta = list(accumulate((fila[4] for fila in resultado.serie_colas), max))
+        self.sillas_por_fila = sillas_por_fila(max(self._cola_max_hasta, default=0))
         self.t = 0.0
         self._borrar_personas()
         self._redibujar()
@@ -282,12 +297,17 @@ class VistaEnVivo(tk.Canvas):
         """
         self.fin_mostrador = 1.5 + max(4.5, ANCHO_VENTANILLA * p.n_ventanillas)
         self.x0 = max(9.0, self.fin_mostrador + 3.0)            # donde empieza el consultorio 1
-        self.ancho_consultorio = max(ANCHO_MIN_CONSULTORIO, (W_BASE - 9.0) / p.n_medicos)
+        # Sala de espera: dx = cuánto más ancha (o angosta) es que la sala base de 7 sillas por fila
+        cols = self.sillas_por_fila
+        self.dx_sala = (cols - SILLAS_POR_FILA) * SEPARACION_SILLAS
+        ancho_minimo = W_BASE + max(0.0, self.dx_sala)          # si la sala crece, el piso también
+        self.ancho_consultorio = max(ANCHO_MIN_CONSULTORIO, (ancho_minimo - self.x0) / p.n_medicos,
+                                     (W_BASE - 9.0) / p.n_medicos)
         self.W = self.x0 + p.n_medicos * self.ancho_consultorio
         # La sala de espera se corre al centro del espacio que quede libre
-        self.s = (self.W - W_BASE + (self.x0 - 9.0)) / 2
-        self.asientos = [(14.3 + self.s + col * 1.1, 9.0 + fila * 1.6)           # sillas de la sala
-                         for fila in range(FILAS_SILLAS) for col in range(SILLAS_POR_FILA)]
+        self.s = (self.W - W_BASE - self.dx_sala + (self.x0 - 9.0)) / 2
+        self.asientos = [(14.3 + self.s + col * SEPARACION_SILLAS, 9.0 + fila * 1.6)   # sillas de la sala
+                         for fila in range(FILAS_SILLAS) for col in range(cols)]
         self.x_pasillo = 13.4 + self.s                          # pasillo de entrada a la sala (junto al muro)
         self.x_muro_tv = 12.75 + self.s                          # muro corto con la TV de turnos
         self.x_ventanilla = [1.5 + (k + 0.5) * (self.fin_mostrador - 1.5) / p.n_ventanillas
@@ -481,7 +501,7 @@ class VistaEnVivo(tk.Canvas):
         self._personas.clear()        # sus figuras se borraron; la posición (_mundo) se conserva: nadie salta
         self._calcular_posiciones(ancho, alto)
         p = self.resultado.params
-        clave = (ancho, alto, self.con_panel, p.n_medicos, p.n_ventanillas)
+        clave = (ancho, alto, self.con_panel, p.n_medicos, p.n_ventanillas, self.sillas_por_fila)
         if clave in self._cache_escena:                         # ya se pintó con este tamaño: se reutiliza
             self.imagen_vidrio = self._cache_escena[clave]
         else:
@@ -497,6 +517,7 @@ class VistaEnVivo(tk.Canvas):
             self._dibujar_panel()
         else:
             self._dibujar_leyenda()
+        self._panel_dibujado = self.con_panel             # el panel ya tiene reloj y textos que actualizar
         self._dibujar_controles()
         self._actualizar()
 
@@ -513,7 +534,7 @@ class VistaEnVivo(tk.Canvas):
         if self.resultado is None or ancho < 400 or alto < 400:
             return
         p = self.resultado.params
-        clave = (ancho, alto, con_panel, p.n_medicos, p.n_ventanillas)
+        clave = (ancho, alto, con_panel, p.n_medicos, p.n_ventanillas, self.sillas_por_fila)
         if clave in self._cache_escena:
             return
         guardado = (self.con_panel, self.tw, self.th, self.zh, self.ox, self.oy, self.L)
@@ -577,8 +598,9 @@ class VistaEnVivo(tk.Canvas):
             y += 0.45
             fila += 1
 
-        self._poligono([(13.5 + s, 8.1), (22.4 + s, 8.1), (22.4 + s, 15.3), (13.5 + s, 15.3)], "#E9D6B9")   # alfombra
-        self._poligono([(13.8 + s, 8.4), (22.1 + s, 8.4), (22.1 + s, 15.0), (13.8 + s, 15.0)], "#F5E8D3")
+        d = self.dx_sala                                        # la alfombra crece con la sala
+        self._poligono([(13.5 + s, 8.1), (22.4 + s + d, 8.1), (22.4 + s + d, 15.3), (13.5 + s, 15.3)], "#E9D6B9")
+        self._poligono([(13.8 + s, 8.4), (22.1 + s + d, 8.4), (22.1 + s + d, 15.0), (13.8 + s, 15.0)], "#F5E8D3")
         self._poligono([(0.6, 0.4), (fm + 2.2, 0.4), (fm + 2.2, 5.4), (0.6, 5.4)], "#E8F0FA")   # zona de admisión
         self._poligono([(0, 11.9), (1.8, 11.9), (1.8, 14.1), (0, 14.1)], "#8E9AA8")         # felpudo
         for k in range(1, 6):
@@ -669,11 +691,13 @@ class VistaEnVivo(tk.Canvas):
         # --- 5) Sala de espera: sillas, mesita y dispensador de agua ----------- #
         for x, y in self.asientos:
             self._silla(x, y, mira="-y", tapiz=("#F0B36B", "#D99A4E", "#C78A42"))
+        s += self.dx_sala                                       # mesita y dispensador: tras la última silla
         self._caja(21.75 + s, 10.3, 22.45 + s, 11.3, 0.5, "#D9B48E", "#C49A72", "#AD855F", sombra=100)  # mesita
         self._caja(21.85 + s, 10.45, 22.25 + s, 10.75, 0.04, "#5AC8FA", "#43AEDD", "#3A9BC6", z0=0.5)
         self._caja(21.9 + s, 10.8, 22.3 + s, 11.1, 0.04, "#FF9F0A", "#E08A00", "#C77A00", z0=0.5)
         self._caja(23.0 + s, 8.7, 23.55 + s, 9.25, 1.0, "#F4F6F8", "#E4E8ED", "#D2D8DF", sombra=110)  # dispensador
         tx, ty = self.iso(23.27 + s, 8.97, 1.0)
+        s -= self.dx_sala
         r = self.th * 0.32
         self._ovalo(tx, ty - r * 0.9, r, r * 1.1, "#9FD0F0", "#7FB8DE")
 
@@ -904,7 +928,7 @@ class VistaEnVivo(tk.Canvas):
         for luz in self.luces_ventanilla:
             self.tag_raise(luz)
         self._texto_mundo((1.5 + fm) / 2, 0, 2.66, "ADMISIÓN", th * 0.58, C["acento"])     # en la pared del fondo
-        self._texto_mundo(17.9 + self.s, 15.6, 0.02, "SALA DE ESPERA", th * 0.55, C["naranja"])
+        self._texto_mundo(17.9 + self.s + self.dx_sala / 2, 15.6, 0.02, "SALA DE ESPERA", th * 0.55, C["naranja"])
         self._texto_mundo(self.W - 1.3, 12.4, 0.05, "SALIDA  →", th * 0.6, C["verde"])
         self._dibujar_pantallas()
 
@@ -1073,10 +1097,12 @@ class VistaEnVivo(tk.Canvas):
         sx, sy = persona["pantalla"]
         arriba = sy - persona["partes"]["k"] * 2.5
         texto = self.create_text(sx, arriba, text="\n".join(lineas), font=_f(12), fill=C["texto"], anchor="s",
-                                 justify="center", tags="info")
+                                 justify="center", tags="info", state="disabled")
         x0, y0, x1, y1 = self.bbox(texto)
+        # "disabled": el globo no atrapa el mouse. Si lo atrapara y quedara encima del cursor, Tk diría
+        # que el mouse salió del paciente, se borraría el globo, volvería a "entrar"... sin fin (CPU 100 %).
         fondo = rect_redondeado(self, x0 - 10, y0 - 7, x1 + 10, y1 + 7, 10, fill="white", outline=C["borde"],
-                                tags="info")
+                                tags="info", state="disabled")
         self.tag_lower(fondo, texto)
         self.tag_raise("info")
 
@@ -1142,8 +1168,10 @@ class VistaEnVivo(tk.Canvas):
             i = self._asiento_sala[x.id]
             if i < len(self.asientos):
                 return estado, self.asientos[i], True, True
-            extra = i - len(self.asientos)
-            return estado, (14.0 + self.s + (extra % 8) * 0.9, 15.7 + (extra // 8) * 0.8), False, False
+            extra = i - len(self.asientos)                      # sala llena: de pie, al borde de la alfombra
+            por_fila = self.sillas_por_fila + 1
+            return estado, (14.0 + self.s + (extra % por_fila) * 0.95 + (extra // por_fila % 2) * 0.45,
+                            15.55 + (extra // por_fila % 2) * 0.35), False, False
         if t < x.fin_consulta:
             return "consulta", (self.x_consultorio[self.medico_de[x.id]], 3.3), True, True
         return "salida", (self.W + 1.5, 12.4 + (x.id % 3 - 1) * 0.6), False, False
@@ -1214,17 +1242,47 @@ class VistaEnVivo(tk.Canvas):
     def _dibujar_titulo(self):
         x0, _, x1, _ = self.L["escena"]
         p = self.resultado.params
-        self.create_text(x0 + 4, 32, anchor="w", text="Clínica Salud Integral", font=_f(22, "bold"), fill=C["texto"])
-        self.create_text(x0 + 4, 58, anchor="w", font=_f(12), fill=C["texto2"],
-                         text=f"{p.n_medicos} médicos  ·  {p.n_ventanillas} ventanilla(s)  ·  "
-                              f"{60 / p.media_entre_llegadas:.1f} pacientes por hora  ·  jornada de {p.duracion:g} min")
-        x = x1
+        x = x1                                               # botones primero: definen el espacio libre
         for texto, comando, tipo, ancho in (("Ver dashboard  ›", self.al_ver_dashboard, "principal", 160),
                                             ("⚙  Parámetros…", self.al_parametros, "secundario", 140),
                                             ("Otra jornada", self.al_otra_jornada, "secundario", 120)):
             if comando:
                 BotonCanvas(self, (x - ancho, 24, x, 58), texto, comando, tipo=tipo, tamano=13)
                 x -= ancho + 8
+        libre = x - 8                                        # hasta aquí pueden llegar los textos
+
+        titulo = self.create_text(x0 + 4, 32, anchor="w", text="Clínica Salud Integral", font=_f(22, "bold"),
+                                  fill=C["texto"])
+        x_sub = x0 + 4
+        if self.escenario:                                   # píldora azul: este día va con un escenario
+            texto = self.create_text(self.bbox(titulo)[2] + 24, 33, anchor="w", tags="pildora_esc",
+                                     text=f"Escenario: {self.escenario}   ✕", font=_f(12, "bold"), fill=C["acento"])
+            if self.bbox(texto)[2] + 10 > libre:             # no cabe junto al título: va en la 2.ª línea
+                self.coords(texto, x0 + 14, 62)
+                x_sub = self.bbox(texto)[2] + 22
+            bx0, by0, bx1, by1 = self.bbox(texto)
+            fondo = rect_redondeado(self, bx0 - 10, by0 - 4, bx1 + 10, by1 + 4, 10, fill=C["acento_suave"],
+                                    outline="", tags="pildora_esc")
+            self.tag_lower(fondo, texto)
+            if self.al_quitar_escenario:                     # clic en la píldora = volver a los parámetros
+                self.tag_bind("pildora_esc", "<Button-1>", lambda ev: self.al_quitar_escenario())
+                self.tag_bind("pildora_esc", "<Enter>", lambda ev: self.configure(cursor="hand2"))
+                self.tag_bind("pildora_esc", "<Leave>", lambda ev: self.configure(cursor=""))
+
+        # Subtítulo: se acorta si no cabe antes de los botones (ventanas angostas)
+        medicos = f"{p.n_medicos} médico" + ("s" if p.n_medicos != 1 else "")
+        ventanillas = f"{p.n_ventanillas} ventanilla" + ("s" if p.n_ventanillas != 1 else "")
+        consulta = [f"consulta al {p.factor_consulta:.0%}"] if p.factor_consulta != 1 else []
+        por_hora = f"{60 / p.media_entre_llegadas:.1f} pacientes por hora"
+        variantes = ([medicos, ventanillas] + consulta + [por_hora, f"jornada de {p.duracion:g} min"],
+                     [medicos, ventanillas] + consulta + [por_hora],
+                     [medicos, ventanillas] + consulta, [medicos] + consulta)
+        y_sub = 62 if x_sub > x0 + 4 else 58
+        sub = self.create_text(x_sub, y_sub, anchor="w", font=_f(12), fill=C["texto2"])
+        for partes in variantes:
+            self.itemconfigure(sub, text="  ·  ".join(partes))
+            if self.bbox(sub)[2] <= libre:
+                break
 
     def _vidrio(self, caja, radio=18):
         """Panel de vidrio esmerilado: escena recortada + desenfoque + blanco 75 % + sombra suave."""
@@ -1373,18 +1431,21 @@ class VistaEnVivo(tk.Canvas):
         ahora = time.perf_counter()
         dt = min(ahora - self._ultimo_cuadro, 0.1)
         self._ultimo_cuadro = ahora
-        if self.resultado is not None and self.L is not None and self.winfo_ismapped():
-            if self.reproduciendo:
-                self.t = min(self.t + dt * self.velocidad, self.fin_total)
-                self._dt = dt
-                if self.t >= self.fin_total:
-                    self.reproduciendo = False
-                    self._actualizar_boton_play()
-            self._actualizar()
-        # Si el cuadro tardó, se espera igual un mínimo: la ventana siempre queda libre para
-        # atender clics (si no, un equipo lento se quedaría "pegado" dibujando).
-        gastado = (time.perf_counter() - ahora) * 1000
-        self.after(max(12, int(CUADROS_MS - gastado)), self._cuadro)
+        try:
+            if self.resultado is not None and self.L is not None and self.winfo_ismapped():
+                if self.reproduciendo:
+                    self.t = min(self.t + dt * self.velocidad, self.fin_total)
+                    self._dt = dt
+                    if self.t >= self.fin_total:
+                        self.reproduciendo = False
+                        self._actualizar_boton_play()
+                self._actualizar()
+        finally:
+            # finally: aunque un cuadro falle, el siguiente se programa igual (si no, la animación
+            # se detendría para siempre). Si el cuadro tardó, se espera igual un mínimo: la ventana
+            # siempre queda libre para atender clics.
+            gastado = (time.perf_counter() - ahora) * 1000
+            self.after(max(12, int(CUADROS_MS - gastado)), self._cuadro)
 
     def _actualizar(self):
         t = self.t
@@ -1533,7 +1594,9 @@ class VistaEnVivo(tk.Canvas):
         self._actualizar_panel(t, res.params, pacientes, len(cola_adm), len(sala), len(ocupadas["consulta"]))
 
     def _actualizar_panel(self, t, p, pacientes, en_cola_adm, en_sala, en_consulta):
-        if not self.con_panel:
+        # Al pedir el panel, con_panel cambia al instante pero el panel se dibuja un poco después
+        # (al redimensionar): hasta entonces no hay reloj ni textos que actualizar.
+        if not self.con_panel or not getattr(self, "_panel_dibujado", False):
             return
         duracion = p.duracion
         reloj = HORA_APERTURA + t

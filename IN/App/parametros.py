@@ -13,8 +13,9 @@ class Parametros:
     duracion: float = 480.0             
 
     # --- Llegadas: distribución exponencial ------------------------------- #
-    # 5 pacientes x hora = 1 paciente cada 12 minutos en promedio.
-    media_entre_llegadas: float = 12.0
+    # 12 pacientes x hora = 1 paciente cada 5 minutos en promedio (autorizado por el profesor;
+    # el enunciado original decía 5 pacientes/h = 12 min).
+    media_entre_llegadas: float = 5.0
 
     # --- Registro (ventanilla de admisión): distribución uniforme ---------- #
     registro_min: float = 3.0
@@ -142,9 +143,9 @@ def escenarios_predefinidos(base, reduccion_consulta=0.20):
         raise ValueError("La reducción de la consulta debe estar entre 0 y 1 (por ejemplo 0.20).")
     porcentaje = round(reduccion_consulta * 100)
     return {
-        f"Actual ({base.n_medicos} médicos)": base,
+        f"Actual ({base.n_medicos} médico{'s' if base.n_medicos != 1 else ''})": base,
         f"+1 médico ({base.n_medicos + 1})": base.con(n_medicos=base.n_medicos + 1),
-        f"Consulta -{porcentaje} %": base.con(
+        f"Consulta más corta (−{porcentaje} %)": base.con(
             factor_consulta=base.factor_consulta * (1 - reduccion_consulta)
         ),
     }

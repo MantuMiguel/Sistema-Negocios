@@ -21,7 +21,7 @@ El enunciado oficial del profesor está en el Word que acompaña este proyecto. 
 | Elemento | Valor |
 |---|---|
 | Jornada | 480 min (8 h). Las llegadas se cortan en el min 480; los que ya entraron terminan su atención |
-| Entre llegadas | **Exponencial**, media **12 min** (5 pacientes/h). En Python: `expovariate(1/12)` (recibe la **tasa**) |
+| Entre llegadas | **Exponencial**, media **5 min** (12 pacientes/h, autorizado por el profe; el Word decía 12 min = 5/h). En Python: `expovariate(1/5)` (recibe la **tasa**) |
 | Registro en admisión | **Uniforme** 3–7 min |
 | Consulta | **Triangular** mín 12 / moda 18 / máx 25. En Python: `triangular(12, 25, 18)` (orden **mín, máx, moda**) |
 | Admisión | 1 ventanilla (recurso capacidad 1), cola FIFO |

@@ -77,9 +77,38 @@ Marca con `[x]` lo que se vaya cerrando.
       anterior en el pie; «Correr» vuelve a la muestra oficial (reproducible)
 - [x] 19w3. Clic en una barra del histograma: abre el día «del medio» de esa barra en vivo y en el resumen
       (la réplica i usa la semilla base + i); manito al pasar el mouse
-- [ ] 19x. Escenarios y Validación con el mismo estilo (veredicto, hover, animación, menos jerga)
-- [ ] 19y. Primera visita a Escenarios/Validación: ~0,5–1 s bloqueado al dibujar (constrained_layout de 4
-      paneles + scrollbar); revisar al rediseñar esos módulos
+- [x] 19x1. Escenarios como el resumen: veredicto que recomienda ("Consulta -20 % lo resuelve con menos
+      tiempo ocioso; +1 médico baja más la espera pero deja 5,6 h más libres"), 3 tarjetas con el cambio
+      vs actual (✓ si no es azar, globo con el rango del 95 %), Gráfico 5 en 4 paneles (espera, días > 20 min,
+      médicos ocupados con límite 85 %, horas libres), hover por barra, barras que suben, tabla con ✓
+- [x] 19x3. Textos 100 % dinámicos (probado con llegadas cada 5 min, meta 30 min, jornada 10 h, 3 médicos):
+      título de Monte Carlo con la meta real, aviso de recepción saturada en Monte Carlo y Escenarios,
+      "sin margen" si la alternativa pasa el 85 %, filtro "En consulta al cierre" (cuadra con pendientes)
+- [x] 19x4. «▶ En vivo» en cada tarjeta de Escenarios: abre el mismo día (misma semilla, mismos pacientes) con el
+      escenario aplicado sobre los parámetros; píldora «Escenario: … ✕» en el en vivo (clic = quitarlo) y en el
+      subtítulo del resumen; «Otra jornada» lo conserva; el − + de médicos con «+1 médico» parte del valor visto
+- [x] 19x5. Revisión de analista de Escenarios: veredicto corto que recomienda (sin «ocioso»), tarjetas como
+      Monte Carlo (recomendada con borde azul y ★), Gráfico 5 nuevo (espera P5–P95 + promedio contra la meta,
+      médicos ocupados sobre la zona eficiente 50–85 %), pestaña «¿Cuántos médicos?» (1–4 médicos, mismos
+      días: responde la pregunta gerencial), CSV extra *_medicos.csv, nota del P95 en Monte Carlo
+- [x] 19x6. Escenarios más claro: Gráfico 5 con barras simples (espera promedio + «1 de cada 13 días pasa de
+      20 min», médicos ocupados sobre la zona eficiente), «Consulta más corta (−20 %)» con globo que explica
+      el supuesto, botón «¿Por qué?» con la tabla de criterios ✓/✗ (también en «¿Cuántos médicos?»),
+      veredictos de una línea
+- [x] 19x7. Excel nuevo (SimulacionYASAI_V2.0, 12 pacientes/h autorizado por el profe): JSON regenerado,
+  Prueba 1 = 93/93 pacientes y 11/11 indicadores, Prueba 2 = 12/12 comparables. Valores por defecto de la app
+  pasan a media 5 min. Botón «⤒ Importar Excel…» en Validación (revisa el archivo, guarda el JSON anterior y valida).
+- [x] 19x8. «¿Cuánto personal?» en Escenarios: matriz ventanillas × médicos con la espera total, recomienda el
+  equipo más chico que cumple (con 12/h: 2 ventanillas y 5 médicos, 3.2 min). «¿Por qué?» con criterios y CSV `_personal`.
+- [x] 19x9. En vivo: se colgaba (CPU 100 %) con el mouse sobre un paciente cuando el globo quedaba bajo el
+  cursor (bucle Enter/Leave): el globo ahora es `state="disabled"`. Recolección de basura solo en el hilo
+  principal mientras hay tareas (evita «Fatal Python error: PyEval_RestoreThread»). Sala de espera variable:
+  4 filas × 4–14 sillas según la cola máxima para consulta de la jornada; el piso se ensancha si hace falta.
+  Al pasar al panel izquierdo la animación moría (AttributeError `panel_reloj`: se actualizaba antes de
+  dibujarse): ahora se espera a que esté dibujado y `_cuadro` programa el siguiente cuadro en un `finally`.
+- [ ] 19x2. Validación con el mismo estilo (veredicto, hover en los puntos, nombres sin "(1/0)", animación)
+- [x] 19y. Primera visita a Escenarios: de ~0,5–1 s a ~0,18 s (márgenes fijos en vez de constrained_layout,
+      tabla sin scrollbar). Falta medir Validación al rediseñarla
 - [ ] 19j. (Opcional) Zoom con la rueda del mouse y arrastrar para mover la vista (útil con 6+ médicos)
 
 ## Fase B (continuación) — Dashboard y análisis
