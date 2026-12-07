@@ -24,6 +24,11 @@ Marca con `[x]` lo que se vaya cerrando.
 - [x] 19b. Vista isométrica 2.5D: piso, paredes, mostrador, sillas, consultorios; personas que
       caminan y se sientan (color de ropa = estado); pantalla completa (sin barra lateral ni superior)
 - [ ] 19c. Revisar con el usuario: aspecto de las personas, velocidad, tamaños
+- [x] 19d. Clínica más realista: paredes con grosor, ventanas, parquet, consultorios amueblados,
+      plantas y sombras suaves (3D con Ursina probado y descartado)
+- [x] 19e. Dashboard en vivo a la derecha (estilo FlexSim): KPIs, llegados/atendidos, donas por
+      médico, colas y tabla por médico; se oculta con "Ocultar ›"
+- [ ] 19f. Muebles (sillas reales), personas más grandes y animación al caminar
 
 ## Fase B (continuación) — Dashboard y análisis
 - [x] 9. Dashboard · Gráfico 1: evolución de las colas en el tiempo

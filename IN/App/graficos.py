@@ -5,6 +5,8 @@ Así la app solo tiene que llamar a `canvas.draw_idle()` después.
 (Parecido a un "renderer" en Java: recibe datos y pinta, no sabe de botones.)
 """
 
+import math
+
 import matplotlib
 from matplotlib.figure import Figure
 from matplotlib.ticker import MaxNLocator, PercentFormatter
@@ -156,6 +158,90 @@ def dibujar_utilizacion(fig, resultado, ind):
     ax.set_xticks([0, 0.5, 1])
     ax.set_xlabel("Tiempo ocupado")
     ax.grid(axis="y", visible=False)
+
+
+# --------------------------------------------------------------------------- #
+#  Dashboard EN VIVO: los mismos datos, pero solo hasta el minuto t de la reproducción
+# --------------------------------------------------------------------------- #
+def estado_medicos(resultado, t, medico_de=None):
+    """Por cada médico: (ocupado_ahora, pacientes_terminados, fracción del tiempo ocupado hasta t)."""
+    p = resultado.params
+    if medico_de is None:
+        medico_de = asignar_servidores(resultado.pacientes, "inicio_consulta", "fin_consulta", p.n_medicos)
+    datos = [[False, 0, 0.0] for _ in range(p.n_medicos)]
+    for x in resultado.pacientes:
+        k = medico_de[x.id]
+        if x.inicio_consulta <= t < x.fin_consulta:
+            datos[k][0] = True
+        if x.fin_consulta <= t:
+            datos[k][1] += 1
+        datos[k][2] += max(0.0, min(x.fin_consulta, t) - min(x.inicio_consulta, t))
+    for d in datos:
+        d[2] = d[2] / t if t > 0 else 0.0
+    return datos
+
+
+def dibujar_flujo_vivo(fig, resultado, t):
+    """Pacientes que llegaron vs. atendidos (acumulado) hasta el minuto t."""
+    ax = _ejes(fig)
+    fin = resultado.fin_simulacion
+    llegadas = sorted(x.llegada for x in resultado.pacientes if x.llegada <= t)
+    salidas = sorted(x.fin_consulta for x in resultado.pacientes if x.fin_consulta <= t)
+    for tiempos, color, nombre in ((llegadas, C["acento"], "Llegaron"), (salidas, C["verde"], "Atendidos")):
+        xs = [0.0] + tiempos + [t]
+        ys = [0] + list(range(1, len(tiempos) + 1)) + [len(tiempos)]
+        ax.step(xs, ys, where="post", color=color, linewidth=1.8, label=f"{nombre}: {len(tiempos)}")
+    ax.axvline(resultado.params.duracion, color=C["texto3"], linestyle="--", linewidth=1)
+    ax.set_xlim(0, fin + 5)
+    ax.set_ylim(0, len(resultado.pacientes) + 2)
+    ax.yaxis.set_major_locator(MaxNLocator(integer=True, nbins=5))
+    ax.set_xlabel("Minuto")
+    ax.legend(loc="upper left")
+
+
+def dibujar_donas_vivo(fig, resultado, t, estados):
+    """Una dona por médico (ocupado vs libre hasta t) y otra para admisión, como en FlexSim."""
+    fig.clear()
+    n = len(estados)
+    columnas = min(3, n)
+    filas = math.ceil(n / columnas)
+    for k, (ocupado_ahora, atendidos, fraccion) in enumerate(estados):
+        ax = fig.add_subplot(filas, columnas, k + 1)
+        ax.set_facecolor(C["tarjeta"])
+        color = C["verde"] if ocupado_ahora else C["acento"]
+        ax.pie([fraccion, max(0.0, 1 - fraccion)] if t > 0 else [0, 1], colors=[color, C["control"]],
+               startangle=90, counterclock=False, wedgeprops={"width": 0.28, "linewidth": 0})
+        ax.text(0, 0.08, f"{fraccion:.0%}", ha="center", va="center", fontsize=FUENTE + 3,
+                fontweight="bold", color=C["texto"])
+        ax.text(0, -0.28, "atendiendo" if ocupado_ahora else "libre", ha="center", va="center",
+                fontsize=FUENTE - 1, color=color)
+        ax.set_title(f"Médico {k + 1}", fontsize=FUENTE, color=C["texto2"], pad=2)
+        ax.set_aspect("equal")
+
+
+def dibujar_colas_vivo(fig, resultado, t):
+    """Colas de admisión y consulta hasta el minuto t (eje fijo para que no salte)."""
+    ax = _ejes(fig)
+    ultimo = {}
+    for fila in resultado.serie_colas:
+        if fila[0] > t:
+            break
+        ultimo[fila[0]] = (fila[3], fila[4])
+    xs = [0.0] + list(ultimo) + [t]
+    adm = [0] + [v[0] for v in ultimo.values()]
+    con = [0] + [v[1] for v in ultimo.values()]
+    adm.append(adm[-1])
+    con.append(con[-1])
+    for valores, color, nombre in ((adm, C["acento"], "Admisión"), (con, C["naranja"], "Consulta")):
+        ax.step(xs, valores, where="post", color=color, linewidth=1.5, label=nombre)
+        ax.fill_between(xs, valores, step="post", color=color, alpha=0.12, linewidth=0)
+    maximo = max((fila[3] for fila in resultado.serie_colas), default=0)
+    maximo = max(maximo, max((fila[4] for fila in resultado.serie_colas), default=0), 1)
+    ax.set_xlim(0, resultado.fin_simulacion + 5)
+    ax.set_ylim(0, maximo + 0.5)
+    ax.yaxis.set_major_locator(MaxNLocator(integer=True, nbins=4))
+    ax.set_xlabel("Minuto")
+    ax.legend(loc="upper left", ncols=2)
 
 
 if __name__ == "__main__":

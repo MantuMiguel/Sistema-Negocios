@@ -28,6 +28,7 @@ import customtkinter as ctk
 from parametros import Parametros, ConfigMonteCarlo, MIN_REPLICAS_TRABAJO
 from modelo import ejecutar_simulacion, calcular_indicadores
 from vivo import VistaEnVivo
+from panel_vivo import PanelEnVivo
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 import graficos
 from estilo import (C, fuente, color_por_nivel, Tarjeta, TarjetaIndicador, Chip, Stepper, FilaNavegable,
@@ -481,10 +482,31 @@ class AppClinica:
         pagina = ctk.CTkFrame(self.contenedor, fg_color="transparent")
         pagina.grid(row=0, column=0, sticky="nsew")
         self.paginas["vivo"] = pagina
+        pagina.grid_rowconfigure(0, weight=1)
+        pagina.grid_columnconfigure(0, weight=1)
         self.vista_vivo = VistaEnVivo(pagina, al_ver_dashboard=lambda: self.ir_a("jornada"),
                                       al_otra_jornada=self._otra_jornada, al_parametros=self.abrir_parametros,
                                       al_cambiar_recurso=self._cambiar_recurso)
-        self.vista_vivo.pack(fill="both", expand=True)
+        self.vista_vivo.grid(row=0, column=0, sticky="nsew")
+        # Dashboard en vivo a la derecha (como en FlexSim): se puede ocultar para ver solo la clínica
+        self.panel_vivo = PanelEnVivo(pagina, obtener_minuto=lambda: self.vista_vivo.t,
+                                      estilo_tabla=self.estilo_tabla, al_ocultar=lambda: self._mostrar_panel_vivo(False))
+        self.panel_vivo.grid(row=0, column=1, sticky="ns")
+        self.boton_panel_vivo = ctk.CTkButton(pagina, text="‹  Dashboard en vivo", width=150, height=30,
+                                              corner_radius=15, font=fuente(12, "bold"), fg_color=C["acento"],
+                                              command=lambda: self._mostrar_panel_vivo(True))
+
+        self.vista_vivo.con_panel = False      # el dashboard en vivo ya muestra reloj y datos
+
+    def _mostrar_panel_vivo(self, visible):
+        """Dashboard en vivo a la derecha  <->  panel de vidrio a la izquierda (no los dos a la vez)."""
+        if visible:
+            self.boton_panel_vivo.place_forget()
+            self.panel_vivo.grid()
+        else:
+            self.panel_vivo.grid_remove()
+            self.boton_panel_vivo.place(relx=1.0, rely=0.5, x=-14, anchor="e")
+        self.vista_vivo.mostrar_panel(not visible)
 
     def _cambiar_recurso(self, clave, delta):
         """Botones − / + de la simulación en vivo (médicos o ventanillas)."""
@@ -523,6 +545,7 @@ class AppClinica:
         resultado = ejecutar_simulacion(params, config.semilla_base)
         indicadores = calcular_indicadores(resultado)
         self.vista_vivo.cargar(resultado)
+        self.panel_vivo.cargar(resultado)
         self._mostrar_jornada(resultado, indicadores, time.time() - inicio)
 
     # ======================================================================= #

@@ -124,6 +124,7 @@ class VistaEnVivo(tk.Canvas):
         self.al_otra_jornada = al_otra_jornada
         self.al_parametros = al_parametros
         self.al_cambiar_recurso = al_cambiar_recurso
+        self.con_panel = True            # panel de vidrio a la izquierda (se oculta si hay dashboard en vivo)
         self.resultado = None
         self.t = 0.0
         self.reproduciendo = False
@@ -192,11 +193,11 @@ class VistaEnVivo(tk.Canvas):
         self._trabajo_redimensionar = self.after(120, self._redibujar)
 
     def _calcular_posiciones(self, ancho, alto):
-        panel = (16, 16, 296, alto - 16)
-        izquierda = panel[2] + 16
+        panel = (16, 16, 296, alto - 16) if self.con_panel else None
+        izquierda = panel[2] + 16 if panel else 16
         centro = (izquierda + ancho - 16) / 2
         barra = (centro - 340, alto - 16 - 60, centro + 340, alto - 16)
-        escena = (izquierda, 78, ancho - 16, barra[1] - 8)
+        escena = (izquierda, 78 if panel else 100, ancho - 16, barra[1] - 8)
         aw, ah = escena[2] - escena[0], escena[3] - escena[1]
         # Tamaño de baldosa para que todo el piso + paredes quepa en la escena.
         self.tw = min(aw * 2 / (W + D), ah / ((W + D) / 4 + ALTO_PARED * 0.575))
@@ -235,12 +236,85 @@ class VistaEnVivo(tk.Canvas):
         self._pil.ellipse(((cx - rx) * s, (cy - ry) * s, (cx + rx) * s, (cy + ry) * s), fill=_rgb(relleno),
                           outline=_rgb(borde) if borde else None, width=s)
 
-    def _caja(self, x0, y0, x1, y1, alto, arriba, frente, lado, z0=0.0):
-        """Bloque 3D: se ven la cara de arriba, la de enfrente (y = y1) y la derecha (x = x1)."""
+    def _caja(self, x0, y0, x1, y1, alto, arriba, frente, lado, z0=0.0, sombra=0, borde=None):
+        """Bloque 3D: se ven la cara de arriba, la de enfrente (y = y1) y la derecha (x = x1).
+
+        sombra: intensidad (0-255) de la sombra suave que deja en el piso.
+        borde: color de un filo fino que hace que el bloque se lea mejor.
+        """
+        if sombra and z0 < 0.05:
+            self._sombra(x0, y0, x1, y1, sombra)
         z1 = z0 + alto
-        self._poligono([(x0, y1, z0), (x1, y1, z0), (x1, y1, z1), (x0, y1, z1)], frente)
-        self._poligono([(x1, y0, z0), (x1, y1, z0), (x1, y1, z1), (x1, y0, z1)], lado)
-        self._poligono([(x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)], arriba)
+        self._poligono([(x0, y1, z0), (x1, y1, z0), (x1, y1, z1), (x0, y1, z1)], frente, borde)
+        self._poligono([(x1, y0, z0), (x1, y1, z0), (x1, y1, z1), (x1, y0, z1)], lado, borde)
+        self._poligono([(x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)], arriba, borde)
+
+    def _sombra(self, x0, y0, x1, y1, fuerza=90, margen=0.12):
+        """Huella oscura en la capa de sombras (luego se desenfoca: sombra suave)."""
+        puntos = [(x0 - margen, y0 - margen), (x1 + margen, y0 - margen),
+                  (x1 + margen, y1 + margen * 2), (x0 - margen, y1 + margen * 2)]
+        self._sombras.polygon([self._px(x, y) for x, y in puntos], fill=fuerza)
+
+    def _cara_y(self, y, x0, x1, z0, z1, relleno, borde=None):
+        """Rectángulo pintado sobre una pared que mira hacia +y (ventanas, zócalos, cuadros)."""
+        self._poligono([(x0, y, z0), (x1, y, z0), (x1, y, z1), (x0, y, z1)], relleno, borde)
+
+    def _cara_x(self, x, y0, y1, z0, z1, relleno, borde=None):
+        """Rectángulo pintado sobre una pared que mira hacia +x."""
+        self._poligono([(x, y0, z0), (x, y1, z0), (x, y1, z1), (x, y0, z1)], relleno, borde)
+
+    def _ventana(self, x0, x1, z0=1.0, z1=2.35):
+        """Ventana en la pared del fondo (y = 0): marco, vidrio, reflejo y parteluz."""
+        self._cara_y(0.0, x0, x1, z0, z1, "#FFFFFF", "#D8DEE6")
+        m = 0.09
+        self._cara_y(0.0, x0 + m, x1 - m, z0 + m, z1 - m, "#CFE4F4")
+        ancho = x1 - x0
+        self._poligono([(x0 + ancho * 0.15, 0, z0 + m), (x0 + ancho * 0.32, 0, z0 + m),
+                        (x0 + ancho * 0.55, 0, z1 - m), (x0 + ancho * 0.38, 0, z1 - m)], "#E3EFF9")
+        medio = (x0 + x1) / 2
+        self._cara_y(0.0, medio - 0.035, medio + 0.035, z0 + m, z1 - m, "#FFFFFF")
+
+    def _maceta(self, x, y, radio, alto, color_maceta="#EFEAE2", color_borde="#D9D1C4"):
+        """Maceta redonda (cilindro visto en isométrico). Devuelve el centro de su boca en pantalla."""
+        s = ESCALA_PIL
+        rx = radio * self.tw * 0.707 * s
+        ry = rx / 2
+        bx, by = self._px(x, y, 0)
+        tx, ty = self._px(x, y, alto)
+        self._sombras.ellipse((bx - rx * 1.3, by - ry * 1.3 + ry * 0.4, bx + rx * 1.3, by + ry * 1.3 + ry * 0.4), fill=110)
+        self._pil.polygon([(bx - rx * 0.82, by), (bx + rx * 0.82, by), (tx + rx, ty), (tx - rx, ty)], fill=_rgb(color_maceta))
+        self._pil.ellipse((bx - rx * 0.82, by - ry * 0.82, bx + rx * 0.82, by + ry * 0.82), fill=_rgb(color_maceta))
+        self._pil.ellipse((tx - rx, ty - ry, tx + rx, ty + ry), fill=_rgb(color_borde))
+        self._pil.ellipse((tx - rx * 0.8, ty - ry * 0.8, tx + rx * 0.8, ty + ry * 0.8), fill=_rgb("#6B5442"))
+        return tx, ty
+
+    def _planta(self, x, y, tam=1.0, semilla=0, alta=False):
+        """Planta de interior: maceta + follaje en capas (oscuro atrás, claro adelante)."""
+        import random
+        azar = random.Random(semilla)
+        s = ESCALA_PIL
+        tx, ty = self._maceta(x, y, 0.3 * tam, 0.5 * tam)
+        u = self.th * s * tam
+        if alta:                                                 # tronco fino (ficus)
+            self._pil.line([(tx, ty), (tx + u * 0.08, ty - u * 1.6)], fill=_rgb("#7A5A40"), width=max(2, int(u * 0.09)))
+            cy, extension, n_hojas = ty - u * 2.1, 0.95, 16
+        else:
+            cy, extension, n_hojas = ty - u * 0.75, 0.85, 13
+        verdes = ("#2F7A47", "#3E8E57", "#4FA368", "#63B87A", "#7FCB8F")
+        hojas = []
+        for _ in range(n_hojas):
+            angulo = azar.uniform(0, 2 * math.pi)
+            distancia = azar.uniform(0, extension) * u
+            hx = tx + math.cos(angulo) * distancia
+            hy = cy + math.sin(angulo) * distancia * 0.75
+            r = azar.uniform(0.32, 0.5) * u
+            hojas.append((hy, hx, r))
+        hojas.sort()                                             # las de arriba (atrás) primero
+        for i, (hy, hx, r) in enumerate(hojas):
+            tono = verdes[min(len(verdes) - 1, int(i / len(hojas) * len(verdes)))]
+            self._pil.ellipse((hx - r, hy - r * 0.85, hx + r, hy + r * 0.85), fill=_rgb(tono))
+        for hy, hx, r in hojas[-4:]:                             # brillos
+            self._pil.ellipse((hx - r * 0.35, hy - r * 0.55, hx + r * 0.05, hy - r * 0.2), fill=_rgb("#9ED9A9"))
 
     def _texto_mundo(self, x, y, z, texto, tamano, color, peso="bold"):
         sx, sy = self.iso(x, y, z)
@@ -256,99 +330,193 @@ class VistaEnVivo(tk.Canvas):
         self._mundo.clear()
         self._calcular_posiciones(ancho, alto)
 
+        # Tres capas: piso, sombras (se desenfocan) y objetos; luego se juntan en una sola imagen.
         s = ESCALA_PIL
-        grande = Image.new("RGB", (ancho * s, alto * s), _rgb(C["fondo"]))
-        self._pil = ImageDraw.Draw(grande)
+        piso = Image.new("RGBA", (ancho * s, alto * s), _rgb(C["fondo"]) + (255,))
+        self._pil = ImageDraw.Draw(piso)
         self._pil.rounded_rectangle((0, 0, ancho * s - 1, alto * s - 1), 18 * s, fill=_rgb("#E8E9EE"))
         for x in range(12, ancho, 22):                          # cuadrícula de puntos de fondo
             for y in range(12, alto, 22):
                 self._pil.ellipse(((x - 1) * s, (y - 1) * s, (x + 1) * s, (y + 1) * s), fill=_rgb("#D5D7DD"))
+        capa_sombras = Image.new("L", piso.size, 0)
+        self._sombras = ImageDraw.Draw(capa_sombras)
+        objetos = Image.new("RGBA", piso.size, (0, 0, 0, 0))
+        self._capa_objetos = ImageDraw.Draw(objetos)
+
         self._pintar_escena()
-        self.imagen_vidrio = grande.resize((ancho, alto), Image.LANCZOS)   # reducir = bordes suaves
+
+        sombra = Image.new("RGBA", piso.size, _rgb("#4A3F30") + (0,))
+        sombra.putalpha(capa_sombras.filter(ImageFilter.GaussianBlur(4 * s)).point(lambda v: v * 0.55))
+        piso.alpha_composite(sombra)
+        piso.alpha_composite(objetos)
+        self.imagen_vidrio = piso.convert("RGB").resize((ancho, alto), Image.LANCZOS)   # reducir = bordes suaves
         foto = ImageTk.PhotoImage(self.imagen_vidrio)
         self._imagenes.append(foto)
         self.create_image(0, 0, image=foto, anchor="nw")
 
         self._dibujar_detalles()                                # textos, luces y personal (vectores)
         self._dibujar_titulo()
-        self._dibujar_panel()
+        if self.con_panel:
+            self._dibujar_panel()
+        else:
+            self._dibujar_leyenda()
         self._dibujar_controles()
         self._actualizar()
 
     def _pintar_escena(self):
-        """Todo lo que no se mueve, pintado en la imagen (piso, paredes, muebles, plantas)."""
+        """Todo lo que no se mueve, pintado en imágenes (piso, paredes, muebles, plantas)."""
         p = self.resultado.params
-        # --- Piso con baldosas y zonas ------------------------------------- #
-        self._poligono([(0, 0), (W, 0), (W, D), (0, D)], "#F3F0EA", "#DAD5CC")
-        for i in range(1, W):
-            self._linea([(i, 0), (i, D)], "#EAE5DC", 1)
-        for j in range(1, D):
-            self._linea([(0, j), (W, j)], "#EAE5DC", 1)
-        self._poligono([(9, 0), (W, 0), (W, 5.6), (9, 5.6)], "#E3F3E8")              # consultorios
-        self._poligono([(13.6, 8.2), (22.2, 8.2), (22.2, 15.2), (13.6, 15.2)], "#F8E7CF")  # sala de espera
-        self._poligono([(1.0, 12.3), (7.8, 12.3), (7.8, 15.4), (1.0, 15.4)], "#E2EDFB")   # fila
-        self._poligono([(0, 12.0), (1.6, 12.0), (1.6, 14.0), (0, 14.0)], "#D5ECF6")       # tapete entrada
+        h = ALTO_PARED
+        ancho = self.ancho_consultorio
+
+        # --- 1) Pisos por zona (capa del piso) --------------------------------- #
+        self._poligono([(0, 0), (W, 0), (W, D), (0, D)], "#F5F2ED", "#DCD6CC")
+        for i in range(2, W, 2):                                 # porcelanato de 2 x 2
+            self._linea([(i, 5.6), (i, D)], "#EBE6DE", 1)
+        for j in range(6, D, 2):
+            self._linea([(0, j), (W, j)], "#EBE6DE", 1)
+        for i in range(2, 9, 2):
+            self._linea([(i, 0), (i, 5.6)], "#EBE6DE", 1)
+        self._linea([(0, 2), (9, 2)], "#EBE6DE", 1)
+        self._linea([(0, 4), (9, 4)], "#EBE6DE", 1)
+
+        self._poligono([(9, 0), (W, 0), (W, 5.6), (9, 5.6)], "#E8D5BA")   # consultorios: parquet
+        fila = 0
+        y = 0.0
+        while y < 5.6:
+            self._linea([(9, y), (W, y)], "#DCC5A5", 1)
+            inicio = 9 + (fila * 1.15) % 2.3
+            x = inicio
+            while x < W:
+                self._linea([(x, y), (x, min(5.6, y + 0.45))], "#DCC5A5", 1)
+                x += 2.3
+            y += 0.45
+            fila += 1
+
+        self._poligono([(13.5, 8.1), (22.4, 8.1), (22.4, 15.3), (13.5, 15.3)], "#E9D6B9")   # alfombra sala
+        self._poligono([(13.8, 8.4), (22.1, 8.4), (22.1, 15.0), (13.8, 15.0)], "#F5E8D3")
+        self._poligono([(1.0, 12.3), (7.8, 12.3), (7.8, 15.4), (1.0, 15.4)], "#E4EEFA")     # fila
+        self._poligono([(0, 11.9), (1.8, 11.9), (1.8, 14.1), (0, 14.1)], "#8E9AA8")         # felpudo
+        for k in range(1, 6):
+            yy = 11.9 + k * 2.2 / 6
+            self._linea([(0.1, yy), (1.7, yy)], "#7C8896", 1)
         self._poligono([(25.4, 10.8), (W, 10.8), (W, 14.0), (25.4, 14.0)], "#DDF2E3")     # salida
 
-        # --- Paredes del fondo, puerta y ventanas ------------------------------ #
-        h = ALTO_PARED
-        self._poligono([(0, 0, 0), (0, D, 0), (0, D, h), (0, 0, h)], "#DDE1E8", "#CDD2DB")
-        self._poligono([(0, 0, 0), (W, 0, 0), (W, 0, h), (0, 0, h)], "#ECEEF2", "#D6DAE1")
-        self._poligono([(0, 12.1, 0), (0, 13.9, 0), (0, 13.9, 2.3), (0, 12.1, 2.3)], "#BFDDF0", "#9FC3DC")
-        for x0 in (1.2, 4.6):
-            self._poligono([(x0, 0, 1.0), (x0 + 2.6, 0, 1.0), (x0 + 2.6, 0, 2.4), (x0, 0, 2.4)], "#D7E9F7", "#B9D2E6")
+        # Sombra suave al pie de las paredes del fondo
+        self._sombra(0, 0, W, 0.35, 70, 0)
+        self._sombra(0, 0, 0.35, D, 70, 0)
 
-        # --- Consultorios: tabiques, escritorio, monitor y silla ---------------- #
-        ancho = self.ancho_consultorio
-        for k in range(p.n_medicos + 1):
-            x = 9.0 + k * ancho
-            self._poligono([(x, 0, 0), (x, 5.6, 0), (x, 5.6, 1.7), (x, 0, 1.7)], "#F6F7F9", "#D3D7DE")
-        for cx in self.x_consultorio:
-            media = min(1.1, ancho * 0.32)
-            self._caja(cx - media, 1.3, cx + media, 2.0, 0.75, "#FFFFFF", "#C9B79C", "#B7A386")
-            self._caja(cx - 0.25, 1.55, cx + 0.15, 1.85, 0.25, "#3A3F4B", "#2C3039", "#22252C", z0=0.75)
-            self._caja(cx - 0.35, 3.0, cx + 0.35, 3.6, 0.45, "#7FA7D9", "#5E87BC", "#4F76A8")
+        # --- 2) Paredes (capa de objetos) ------------------------------------- #
+        self._pil = self._capa_objetos
+        tope, cara_y, cara_x, filo = "#D6CFC4", "#F7F5F1", "#ECE7E0", "#E2DCD3"
+        g = 0.28                                                  # grosor de pared
+        self._caja(-g, -g, W, 0, h, tope, cara_y, filo)                       # fondo (y = 0)
+        self._caja(-g, 0, 0, 11.9, h, tope, filo, cara_x)                     # izquierda (x = 0)
+        self._caja(-g, 14.1, 0, D, h, tope, filo, cara_x)
+        self._caja(-g, 11.9, 0, 14.1, h - 2.45, tope, filo, cara_x, z0=2.45)  # dintel de la entrada
+        self._cara_y(0.0, 0, W, 0, 0.16, "#DCD4C8")                           # zócalos
+        self._cara_x(0.0, 0, 11.9, 0, 0.16, "#D2CABD")
+        self._cara_x(0.0, 14.1, D, 0, 0.16, "#D2CABD")
+        # Puerta de vidrio de la entrada (dos hojas)
+        for y0, y1 in ((11.95, 13.0), (13.0, 14.05)):
+            self._cara_x(-0.14, y0, y1, 0, 2.42, "#D3E8F6", "#9DB8CE")
+        self._cara_x(-0.14, 12.2, 12.45, 0.3, 2.1, "#E6F2FB")
+        # Ventanas del hall
+        self._ventana(0.9, 3.6)
+        self._ventana(4.4, 7.1)
 
-        # --- Admisión: mostrador y monitores ---------------------------------- #
-        self._caja(7.5, 9.0, 12.5, 9.9, 1.0, "#FFFFFF", "#D3E2F8", "#BCD0EF")
+        # --- 3) Consultorios: de atrás hacia adelante para que se tapen bien --- #
+        f = min(1.0, ancho / 4.75)                                # muebles más chicos si hay muchos médicos
+        for k in range(p.n_medicos):
+            xi = 9.0 + k * ancho
+            xd = xi + ancho
+            cx = self.x_consultorio[k]
+            self._caja(xi - 0.09, 0, xi + 0.09, 5.6, 2.4, tope, filo, cara_x, sombra=60)   # tabique izquierdo
+            self._ventana(cx - min(1.1, ancho * 0.24), cx + min(1.1, ancho * 0.24), 1.0, 1.95)
+            # Vitrina / estante al fondo a la izquierda
+            self._caja(xi + 0.25, 0.05, xi + 0.25 + 0.95 * f, 0.6, 1.75, "#F4F6F8", "#FFFFFF", "#DDE3EA",
+                       sombra=110, borde="#D3D9E1")
+            for zz in (0.6, 1.15):
+                self._cara_y(0.6, xi + 0.3, xi + 0.2 + 0.95 * f, zz, zz + 0.03, "#C9D1DB")
+            # Silla del médico
+            self._caja(cx - 0.3, 0.42, cx + 0.3, 0.98, 0.45, "#5B6270", "#4A505C", "#3E434D", sombra=90)
+            # Escritorio de madera con tablero claro y monitor
+            media = min(1.15, ancho * 0.3)
+            self._caja(cx - media, 1.3, cx + media, 2.05, 0.75, "#FAF7F2", "#C49A72", "#AD855F",
+                       sombra=120, borde="#B08A66")
+            self._caja(cx - 0.32, 1.45, cx + 0.12, 1.6, 0.36, "#3A3F4B", "#2C3039", "#22252C", z0=0.75)
+            self._caja(cx - 0.12, 1.5, cx - 0.06, 1.62, 0.1, "#3A3F4B", "#2C3039", "#22252C", z0=0.75)
+            self._caja(cx + 0.35, 1.5, cx + 0.75, 1.8, 0.02, "#FFFFFF", "#E5E5EA", "#D8D8DE", z0=0.75)  # hojas
+            # Silla del paciente
+            self._caja(cx - 0.33, 3.0, cx + 0.33, 3.62, 0.45, "#7FA7D9", "#5E87BC", "#4F76A8", sombra=90)
+            # Camilla (si hay espacio)
+            if ancho >= 4.0:
+                b1 = xd - 0.4
+                b0 = b1 - 0.85
+                self._caja(b0, 0.55, b1, 2.75, 0.5, "#C2CBD5", "#AEB8C3", "#9AA5B1", sombra=110)
+                self._caja(b0 + 0.02, 0.57, b1 - 0.02, 2.73, 0.16, "#BFE6E1", "#9FD3CC", "#8CC4BD", z0=0.5)
+                self._caja(b0 + 0.12, 0.65, b1 - 0.12, 1.05, 0.1, "#FFFFFF", "#ECEFF2", "#E0E4E9", z0=0.66)
+            elif ancho >= 2.6:
+                self._planta(xd - 0.5, 0.6, tam=0.6, semilla=k)
+        # Último tabique (borde derecho) y pared baja del frente, con su puerta
+        self._caja(W - 0.09, 0, W + 0.09, 5.6, 2.4, tope, filo, cara_x, sombra=60)
+        for k, cx in enumerate(self.x_consultorio):
+            xi, xd = 9.0 + k * ancho, 9.0 + (k + 1) * ancho
+            for a, b in ((xi + 0.09, cx - 0.8), (cx + 0.8, xd - 0.09)):
+                if b > a:
+                    self._caja(a, 5.5, b, 5.68, 0.42, tope, filo, cara_x)
+            self._poligono([(cx - 0.8, 5.5), (cx + 0.8, 5.5), (cx + 0.8, 5.68), (cx - 0.8, 5.68)], "#D9C3A3")
+
+        # --- 4) Admisión: mostrador con franja de color y silla de recepción --- #
         for x in self.x_ventanilla:
-            self._caja(x - 0.2, 9.15, x + 0.2, 9.35, 0.35, "#3A3F4B", "#2C3039", "#22252C", z0=1.0)
+            self._caja(x - 0.28, 7.95, x + 0.28, 8.5, 0.45, "#5B6270", "#4A505C", "#3E434D", sombra=90)
+        self._caja(7.3, 8.9, 12.7, 9.9, 1.0, "#FFFFFF", "#F7F9FC", "#E3E9F2", sombra=130, borde="#D5DDE8")
+        self._cara_y(9.9, 7.3, 12.7, 0.72, 0.84, C["acento"])
+        self._caja(7.2, 8.85, 12.8, 9.98, 0.06, "#FFFFFF", "#E9EEF5", "#DCE3EC", z0=1.0, borde="#D5DDE8")
+        for x in self.x_ventanilla:
+            self._caja(x - 0.2, 9.1, x + 0.2, 9.28, 0.35, "#3A3F4B", "#2C3039", "#22252C", z0=1.06)
 
-        # --- Fila con postes y cinta ------------------------------------------- #
+        # --- 5) Fila con postes y cinta ---------------------------------------- #
         for y in (12.35, 15.35):
             self._linea([(x, y, 0.9) for x in (1.2, 3.4, 5.6, 7.8)], "#5B8DEF", max(1.0, self.th * 0.1))
             for x in (1.2, 3.4, 5.6, 7.8):
+                self._sombra(x - 0.12, y - 0.12, x + 0.12, y + 0.12, 90)
                 self._linea([(x, y, 0), (x, y, 1.0)], "#8E96A3", max(2.0, self.th * 0.12))
                 tx, ty = self.iso(x, y, 1.0)
                 self._ovalo(tx, ty, 2.5, 2.5, "#8E96A3")
 
-        # --- Sala de espera: sillas -------------------------------------------- #
+        # --- 6) Sala de espera: sillas, mesita y dispensador de agua ----------- #
         self.asientos = []
         for fila in range(FILAS_SILLAS):
             for col in range(SILLAS_POR_FILA):
                 x, y = 14.3 + col * 1.1, 9.0 + fila * 1.6
-                self._caja(x - 0.35, y - 0.55, x + 0.35, y - 0.4, 0.95, "#E8A75A", "#D18E40", "#C07F35")
-                self._caja(x - 0.35, y - 0.4, x + 0.35, y + 0.25, 0.45, "#F2B46A", "#D99A4E", "#C78A42")
+                self._caja(x - 0.35, y - 0.55, x + 0.35, y - 0.4, 0.95, "#E8A75A", "#D18E40", "#C07F35", sombra=70)
+                self._caja(x - 0.35, y - 0.4, x + 0.35, y + 0.25, 0.45, "#F2B46A", "#D99A4E", "#C78A42", sombra=70)
                 self.asientos.append((x, y))
+        self._caja(21.75, 10.3, 22.45, 11.3, 0.5, "#D9B48E", "#C49A72", "#AD855F", sombra=100)      # mesita
+        self._caja(21.85, 10.45, 22.25, 10.75, 0.04, "#5AC8FA", "#43AEDD", "#3A9BC6", z0=0.5)
+        self._caja(21.9, 10.8, 22.3, 11.1, 0.04, "#FF9F0A", "#E08A00", "#C77A00", z0=0.5)
+        self._caja(23.0, 8.7, 23.55, 9.25, 1.0, "#F4F6F8", "#E4E8ED", "#D2D8DF", sombra=110)        # dispensador
+        tx, ty = self.iso(23.27, 8.97, 1.0)
+        r = self.th * 0.32
+        self._ovalo(tx, ty - r * 0.9, r, r * 1.1, "#9FD0F0", "#7FB8DE")
 
-        # --- Plantas ------------------------------------------------------------ #
-        for x, y in ((0.9, 1.0), (8.2, 0.9), (12.9, 15.0), (22.9, 8.0)):
-            self._caja(x - 0.3, y - 0.3, x + 0.3, y + 0.3, 0.55, "#C8B6A0", "#A88F73", "#957D62")
-            sx, sy = self.iso(x, y, 1.15)
-            r = self.th * 0.75
-            self._ovalo(sx, sy, r, r * 0.9, "#5DBB72", "#4AA35E")
+        # --- 7) Plantas -------------------------------------------------------- #
+        for x, y, tam, alta in ((0.75, 0.75, 1.1, True), (8.35, 0.75, 1.0, False), (0.75, 10.9, 0.9, False),
+                                (12.9, 15.2, 1.0, True), (23.4, 7.9, 1.0, False), (24.8, 15.2, 1.1, True)):
+            self._planta(x, y, tam=tam, semilla=int(x * 7 + y), alta=alta)
 
     def _dibujar_detalles(self):
         """Lo que va encima de la imagen como vectores: textos nítidos, luces que cambian y el personal."""
         p = self.resultado.params
         th = self.th
-        self._texto_mundo(4.4, 0, 2.75, "CLÍNICA SALUD INTEGRAL", th * 0.62, C["acento"])
+        self._texto_mundo(4.0, 0, 2.68, "CLÍNICA SALUD INTEGRAL", th * 0.5, C["acento"])
         self._texto_mundo(0, 13.0, 2.65, "ENTRADA", th * 0.48, C["celeste"])
         self.luces_consultorio = []
         for k, cx in enumerate(self.x_consultorio):
             self._persona_fija(cx, 0.75, "#FFFFFF", PIELES[k % 4], PELOS[(k + 2) % 5], sentado=True, bata=True)
-            self._texto_mundo(cx, 0, 2.45, f"Consultorio {k + 1}", th * 0.5, C["texto2"])
-            sx, sy = self.iso(cx, 0, 2.05)
+            self._texto_mundo(cx, 0, 2.62, f"Consultorio {k + 1}", th * 0.5, C["texto2"])
+            sx, sy = self.iso(cx, 0, 2.22)
             r = max(3, th * 0.18)
             self.luces_consultorio.append(self.create_oval(sx - r, sy - r, sx + r, sy + r, fill=C["verde"], outline=""))
         self.luces_ventanilla = []
@@ -358,14 +526,17 @@ class VistaEnVivo(tk.Canvas):
             r = max(3, th * 0.16)
             self.luces_ventanilla.append(self.create_oval(sx - r, sy - r, sx + r, sy + r, fill=C["verde"], outline=""))
         # El mostrador tapa las piernas de las recepcionistas: se vuelve a pintar su frente encima.
-        frente = [self.iso(*q) for q in ((7.5, 9.9, 0), (12.5, 9.9, 0), (12.5, 9.9, 1.0), (7.5, 9.9, 1.0))]
-        self.create_polygon([c for xy in frente for c in xy], fill="#D3E2F8", outline="")
-        arriba = [self.iso(*q) for q in ((7.5, 9.0, 1.0), (12.5, 9.0, 1.0), (12.5, 9.9, 1.0), (7.5, 9.9, 1.0))]
-        self.create_polygon([c for xy in arriba for c in xy], fill="#FFFFFF", outline="")
+        def plano(puntos, relleno):
+            pantalla = [self.iso(*q) for q in puntos]
+            self.create_polygon([c for xy in pantalla for c in xy], fill=relleno, outline="")
+        plano(((7.3, 9.9, 0), (12.7, 9.9, 0), (12.7, 9.9, 1.0), (7.3, 9.9, 1.0)), "#F7F9FC")
+        plano(((7.3, 9.9, 0.72), (12.7, 9.9, 0.72), (12.7, 9.9, 0.84), (7.3, 9.9, 0.84)), C["acento"])
+        plano(((7.2, 9.98, 1.0), (12.8, 9.98, 1.0), (12.8, 9.98, 1.06), (7.2, 9.98, 1.06)), "#E9EEF5")
+        plano(((7.2, 8.85, 1.06), (12.8, 8.85, 1.06), (12.8, 9.98, 1.06), (7.2, 9.98, 1.06)), "#FFFFFF")
         for luz in self.luces_ventanilla:
             self.tag_raise(luz)
         self._texto_mundo(10.0, 9.4, 2.55, "ADMISIÓN", th * 0.58, C["acento"])
-        self._texto_mundo(17.9, 8.0, 1.3, "SALA DE ESPERA", th * 0.55, C["naranja"])
+        self._texto_mundo(17.9, 8.1, 2.9, "SALA DE ESPERA", th * 0.55, C["naranja"])
         self._texto_mundo(26.7, 12.4, 0.05, "SALIDA  →", th * 0.6, C["verde"])
 
     # ======================================================================= #
@@ -461,6 +632,24 @@ class VistaEnVivo(tk.Canvas):
         foto = ImageTk.PhotoImage(resultado)
         self._imagenes.append(foto)
         self.create_image(x0 - margen, y0 - margen, image=foto, anchor="nw")
+
+    def mostrar_panel(self, visible):
+        """Muestra u oculta el panel de vidrio de la izquierda (la escena gana el espacio)."""
+        if visible != self.con_panel:
+            self.con_panel = visible
+            self._redibujar()
+
+    def _dibujar_leyenda(self):
+        """Leyenda de colores en una sola fila, bajo el título (cuando no hay panel izquierdo)."""
+        x = self.L["escena"][0] + 4
+        y = 84
+        self.create_text(x, y, anchor="w", text="COLOR DE LA ROPA", font=_f(10, "bold"), fill=C["texto3"])
+        x += 128
+        for estado, texto in (("cola_adm", "En fila"), ("registro", "Registrándose"), ("sala", "Esperando médico"),
+                              ("sala_larga", "Espera > umbral"), ("consulta", "En consulta"), ("salida", "Saliendo")):
+            self.create_oval(x, y - 5, x + 10, y + 5, fill=COLOR_ESTADO[estado], outline="")
+            item = self.create_text(x + 15, y, anchor="w", text=texto, font=_f(11), fill=C["texto2"])
+            x = self.bbox(item)[2] + 16
 
     def _dibujar_panel(self):
         x0, y0, x1, y1 = self.L["panel"]
@@ -635,6 +824,8 @@ class VistaEnVivo(tk.Canvas):
         self._actualizar_panel(t, res.params, pacientes, len(cola_adm), len(sala), len(ocupadas["consulta"]))
 
     def _actualizar_panel(self, t, p, pacientes, en_cola_adm, en_sala, en_consulta):
+        if not self.con_panel:
+            return
         duracion = p.duracion
         reloj = HORA_APERTURA + t
         self.itemconfigure(self.panel_reloj, text=f"{int(reloj // 60) % 24:02d}:{int(reloj % 60):02d}")
