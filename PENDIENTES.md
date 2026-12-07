@@ -28,7 +28,18 @@ Marca con `[x]` lo que se vaya cerrando.
       plantas y sombras suaves (3D con Ursina probado y descartado)
 - [x] 19e. Dashboard en vivo a la derecha (estilo FlexSim): KPIs, llegados/atendidos, donas por
       médico, colas y tabla por médico; se oculta con "Ocultar ›"
-- [ ] 19f. Muebles (sillas reales), personas más grandes y animación al caminar
+- [x] 19f. Sillas reales (sala, consultorio, oficina), personas más grandes con brazos y cabello,
+      piernas y brazos que se mueven al caminar, info del paciente al pasar el mouse
+- [x] 19g. Observaciones del usuario: admisión en la esquina del fondo con sillas de espera;
+      sala mirando a los consultorios; rutas por puertas y pasillos (verificado: nadie cruza
+      paredes ni mostrador); cada paciente conserva su silla; minutos de espera sobre la cabeza
+- [x] 19h. Fila en zigzag (serpiente con postes y cinta) en admisión, en lugar de las sillas azules;
+      kiosko de turnos; tabique del consultorio 1 restaurado; tótem "TURNOS" en la sala y
+      pantallitas sobre cada puerta con el número del paciente en consulta (parpadean al llamar);
+      personas con ojos y sombreado; el médico escribe y la recepcionista teclea cuando atienden
+- [x] 19i. La clínica crece con los recursos (consultorio ≥ 4,6 y 1,7 de mostrador por ventanilla);
+      pantallas: marco de puerta con pantalla en cada consultorio + muro con TV "TURNOS" en la sala
+- [ ] 19j. (Opcional) Zoom con la rueda del mouse y arrastrar para mover la vista (útil con 6+ médicos)
 
 ## Fase B (continuación) — Dashboard y análisis
 - [x] 9. Dashboard · Gráfico 1: evolución de las colas en el tiempo
