@@ -24,7 +24,7 @@ import tkinter as tk
 from bisect import bisect_right
 from itertools import accumulate
 
-from PIL import Image, ImageDraw, ImageFilter, ImageTk
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageTk
 
 from estilo import C, fuente
 
@@ -37,6 +37,7 @@ ESCALA_PIL = 2                  # la escena se pinta al doble y se reduce (borde
 W_BASE, D, ALTO_PARED = 28, 16, 3.0   # ancho base: crece con médicos y ventanillas (ver _calcular_planta)
 ANCHO_MIN_CONSULTORIO = 4.6
 ANCHO_VENTANILLA = 1.7
+DISTANCIA_TABIQUE = 2.8         # el escritorio queda al menos a esta distancia del tabique derecho
 PUERTA_FUERA, PUERTA_DENTRO = (-1.2, 13.0), (0.8, 13.0)     # los pacientes entran por la puerta de vidrio
 # Fila en zigzag (como en el cine o el banco) frente a admisión. Puntos desde la CABEZA de la fila
 # (junto al mostrador) hasta la COLA (la entrada de la fila): carril 1 -> carril 2 -> carril 3.
@@ -56,6 +57,26 @@ PELOS = ("#2B2B2B", "#5A3825", "#9C5B2E", "#1C1C1C", "#C9A26B")
 def _rgb(color):
     color = color.lstrip("#")
     return tuple(int(color[i:i + 2], 16) for i in (0, 2, 4))
+
+
+_FUENTES = {}
+
+
+def _fuente_pil(tam, negrita=True):
+    """Fuente de Pillow que exista en Windows, macOS o Linux (si no, la que trae Pillow)."""
+    clave = (tam, negrita)
+    if clave not in _FUENTES:
+        nombres = (("arialbd.ttf", "segoeuib.ttf", "/System/Library/Fonts/SFNS.ttf", "DejaVuSans-Bold.ttf")
+                   if negrita else ("arial.ttf", "segoeui.ttf", "/System/Library/Fonts/SFNS.ttf", "DejaVuSans.ttf"))
+        for nombre in nombres:
+            try:
+                _FUENTES[clave] = ImageFont.truetype(nombre, tam)
+                break
+            except OSError:
+                continue
+        else:
+            _FUENTES[clave] = ImageFont.load_default(tam)
+    return _FUENTES[clave]
 
 
 def _oscurecer(color, factor):
@@ -145,6 +166,7 @@ class VistaEnVivo(tk.Canvas):
         self.velocidad = 5
         self.cola_max = 0
         self._imagenes = []              # Tkinter borra las imágenes si nadie guarda una referencia
+        self._cache_escena = {}          # (ancho, alto, panel, médicos, ventanillas) -> escena ya pintada
         self._personas = {}              # id paciente -> {"tag", "estado", "pantalla"}
         self._mundo = {}                 # id paciente -> [x, y] actual en baldosas
         self._rutas = {}                 # id paciente -> puntos que le faltan recorrer (puertas, pasillos)
@@ -157,6 +179,8 @@ class VistaEnVivo(tk.Canvas):
         self._dt = 0.0
         self._ultimo_cuadro = time.perf_counter()
         self._trabajo_redimensionar = None
+        self._panel_cambiado_en = -10.0
+        self._tamano_dibujado = None
         self.L = None
         self.bind("<Configure>", self._al_redimensionar)
         self.after(CUADROS_MS, self._cuadro)
@@ -177,6 +201,7 @@ class VistaEnVivo(tk.Canvas):
         self._minutos_serie = [fila[0] for fila in resultado.serie_colas]
         self._cola_max_hasta = list(accumulate((fila[4] for fila in resultado.serie_colas), max))
         self.t = 0.0
+        self._borrar_personas()
         self._redibujar()
 
     def reiniciar(self):
@@ -210,10 +235,23 @@ class VistaEnVivo(tk.Canvas):
         """Mundo (baldosas) -> pantalla (píxeles). Proyección isométrica 2:1."""
         return (self.ox + (x - y) * self.tw / 2, self.oy + (x + y) * self.th / 2 - z * self.zh)
 
-    def _al_redimensionar(self, _evento):
+    def _al_redimensionar(self, evento):
+        if (evento.width, evento.height) == self._tamano_dibujado:
+            return                                              # ya está dibujado con este tamaño
+        # Si el cambio viene de ocultar/mostrar el dashboard, se redibuja ya (la escena suele estar en caché);
+        # si el usuario arrastra el borde de la ventana, se espera a que suelte.
+        reciente = time.perf_counter() - self._panel_cambiado_en < 0.6
+        self._pedir_redibujo(0 if reciente else 120)
+
+    def _pedir_redibujo(self, demora):
         if self._trabajo_redimensionar:
             self.after_cancel(self._trabajo_redimensionar)
-        self._trabajo_redimensionar = self.after(120, self._redibujar)
+        self._trabajo_redimensionar = self.after(demora, self._redibujo_pedido) if demora else \
+            self.after_idle(self._redibujo_pedido)
+
+    def _redibujo_pedido(self):
+        self._trabajo_redimensionar = None
+        self._redibujar()
 
     def _calcular_posiciones(self, ancho, alto):
         panel = (16, 16, 296, alto - 16) if self.con_panel else None
@@ -248,11 +286,23 @@ class VistaEnVivo(tk.Canvas):
         self.W = self.x0 + p.n_medicos * self.ancho_consultorio
         # La sala de espera se corre al centro del espacio que quede libre
         self.s = (self.W - W_BASE + (self.x0 - 9.0)) / 2
+        self.asientos = [(14.3 + self.s + col * 1.1, 9.0 + fila * 1.6)           # sillas de la sala
+                         for fila in range(FILAS_SILLAS) for col in range(SILLAS_POR_FILA)]
         self.x_pasillo = 13.4 + self.s                          # pasillo de entrada a la sala (junto al muro)
         self.x_muro_tv = 12.75 + self.s                          # muro corto con la TV de turnos
         self.x_ventanilla = [1.5 + (k + 0.5) * (self.fin_mostrador - 1.5) / p.n_ventanillas
                              for k in range(p.n_ventanillas)]
-        self.x_consultorio = [self.x0 + (k + 0.5) * self.ancho_consultorio for k in range(p.n_medicos)]
+        # Dentro de cada consultorio: el puesto de trabajo (escritorio, médico, silla del paciente y
+        # puerta) a la izquierda y la camilla a la derecha, para que nada se cruce ni toque las paredes.
+        ancho = self.ancho_consultorio
+        # El tabique de la derecha (alto) tapa lo que esté a menos de ~2,8 baldosas de él, así que el
+        # escritorio se arrima a la izquierda y, si el consultorio es angosto, se achica.
+        self.media_escritorio = max(0.6, min(1.15, (ancho - DISTANCIA_TABIQUE - 0.35) / 2))
+        self.x_consultorio = []
+        for k in range(p.n_medicos):
+            xi = self.x0 + k * ancho
+            cx = min(xi + ancho / 2, xi + ancho - DISTANCIA_TABIQUE - self.media_escritorio)
+            self.x_consultorio.append(max(cx, xi + 0.35 + self.media_escritorio))
 
     # ======================================================================= #
     #  Escena fija "horneada" en UNA imagen (Pillow, a doble resolución)
@@ -425,11 +475,56 @@ class VistaEnVivo(tk.Canvas):
         ancho, alto = self.winfo_width(), self.winfo_height()
         if ancho < 400 or alto < 400 or self.resultado is None:
             return
+        self._tamano_dibujado = (ancho, alto)
         self.delete("all")
         self._imagenes.clear()
-        self._borrar_personas()
+        self._personas.clear()        # sus figuras se borraron; la posición (_mundo) se conserva: nadie salta
         self._calcular_posiciones(ancho, alto)
+        p = self.resultado.params
+        clave = (ancho, alto, self.con_panel, p.n_medicos, p.n_ventanillas)
+        if clave in self._cache_escena:                         # ya se pintó con este tamaño: se reutiliza
+            self.imagen_vidrio = self._cache_escena[clave]
+        else:
+            self.imagen_vidrio = self._hornear(ancho, alto)
+            self._guardar_en_cache(clave, self.imagen_vidrio)
+        foto = ImageTk.PhotoImage(self.imagen_vidrio)
+        self._imagenes.append(foto)
+        self.create_image(0, 0, image=foto, anchor="nw")
 
+        self._dibujar_detalles()                                # textos, luces y personal (vectores)
+        self._dibujar_titulo()
+        if self.con_panel:
+            self._dibujar_panel()
+        else:
+            self._dibujar_leyenda()
+        self._dibujar_controles()
+        self._actualizar()
+
+    def _guardar_en_cache(self, clave, imagen):
+        self._cache_escena[clave] = imagen
+        while len(self._cache_escena) > 4:                      # pocas: cada una pesa varios MB
+            self._cache_escena.pop(next(iter(self._cache_escena)))
+
+    def precalentar(self, ancho, alto, con_panel):
+        """Pinta por adelantado la escena para otro tamaño (p. ej. con el dashboard oculto).
+
+        Así, al ocultar o mostrar el dashboard en vivo, el cambio es inmediato.
+        """
+        if self.resultado is None or ancho < 400 or alto < 400:
+            return
+        p = self.resultado.params
+        clave = (ancho, alto, con_panel, p.n_medicos, p.n_ventanillas)
+        if clave in self._cache_escena:
+            return
+        guardado = (self.con_panel, self.tw, self.th, self.zh, self.ox, self.oy, self.L)
+        self.con_panel = con_panel
+        self._calcular_posiciones(ancho, alto)
+        self._guardar_en_cache(clave, self._hornear(ancho, alto))
+        self.con_panel, self.tw, self.th, self.zh, self.ox, self.oy, self.L = guardado
+        self._calcular_posiciones(self.winfo_width(), self.winfo_height())
+
+    def _hornear(self, ancho, alto):
+        """Pinta la escena fija (piso, paredes, muebles) en una imagen de Pillow."""
         # Tres capas: piso, sombras (se desenfocan) y objetos; luego se juntan en una sola imagen.
         s = ESCALA_PIL
         piso = Image.new("RGBA", (ancho * s, alto * s), _rgb(C["fondo"]) + (255,))
@@ -449,19 +544,7 @@ class VistaEnVivo(tk.Canvas):
         sombra.putalpha(capa_sombras.filter(ImageFilter.GaussianBlur(4 * s)).point(lambda v: v * 0.55))
         piso.alpha_composite(sombra)
         piso.alpha_composite(objetos)
-        self.imagen_vidrio = piso.convert("RGB").resize((ancho, alto), Image.LANCZOS)   # reducir = bordes suaves
-        foto = ImageTk.PhotoImage(self.imagen_vidrio)
-        self._imagenes.append(foto)
-        self.create_image(0, 0, image=foto, anchor="nw")
-
-        self._dibujar_detalles()                                # textos, luces y personal (vectores)
-        self._dibujar_titulo()
-        if self.con_panel:
-            self._dibujar_panel()
-        else:
-            self._dibujar_leyenda()
-        self._dibujar_controles()
-        self._actualizar()
+        return piso.convert("RGB").resize((ancho, alto), Image.LANCZOS)   # reducir = bordes suaves
 
     def _pintar_escena(self):
         """Todo lo que no se mueve, pintado en imágenes (piso, paredes, muebles, plantas)."""
@@ -547,7 +630,7 @@ class VistaEnVivo(tk.Canvas):
             xd = xi + ancho
             cx = self.x_consultorio[k]
             self._caja(xi - 0.09, 0, xi + 0.09, 5.6, 2.4, tope, filo, cara_x, sombra=60)   # tabique izquierdo
-            self._ventana(cx - min(1.1, ancho * 0.24), cx + min(1.1, ancho * 0.24), 1.0, 1.95)
+            self._ventana(xi + ancho / 2 - min(1.1, ancho * 0.24), xi + ancho / 2 + min(1.1, ancho * 0.24), 1.0, 1.95)
             # Vitrina / estante al fondo a la izquierda
             self._caja(xi + 0.25, 0.05, xi + 0.25 + 0.95 * f, 0.6, 1.75, "#F4F6F8", "#FFFFFF", "#DDE3EA",
                        sombra=110, borde="#D3D9E1")
@@ -556,7 +639,7 @@ class VistaEnVivo(tk.Canvas):
             # Silla del médico
             self._silla_oficina(cx, 0.75)
             # Escritorio de madera con tablero claro y monitor
-            media = min(1.15, ancho * 0.3)
+            media = self.media_escritorio
             self._caja(cx - media, 1.3, cx + media, 2.05, 0.75, "#FAF7F2", "#C49A72", "#AD855F",
                        sombra=120, borde="#B08A66")
             self._caja(cx - 0.32, 1.45, cx + 0.12, 1.6, 0.36, "#3A3F4B", "#2C3039", "#22252C", z0=0.75)
@@ -584,12 +667,8 @@ class VistaEnVivo(tk.Canvas):
             # (el marco de la puerta con su pantalla es vectorial: ver _dibujar_pantallas)
 
         # --- 5) Sala de espera: sillas, mesita y dispensador de agua ----------- #
-        self.asientos = []
-        for fila in range(FILAS_SILLAS):
-            for col in range(SILLAS_POR_FILA):
-                x, y = 14.3 + s + col * 1.1, 9.0 + fila * 1.6
-                self._silla(x, y, mira="-y", tapiz=("#F0B36B", "#D99A4E", "#C78A42"))
-                self.asientos.append((x, y))
+        for x, y in self.asientos:
+            self._silla(x, y, mira="-y", tapiz=("#F0B36B", "#D99A4E", "#C78A42"))
         self._caja(21.75 + s, 10.3, 22.45 + s, 11.3, 0.5, "#D9B48E", "#C49A72", "#AD855F", sombra=100)  # mesita
         self._caja(21.85 + s, 10.45, 22.25 + s, 10.75, 0.04, "#5AC8FA", "#43AEDD", "#3A9BC6", z0=0.5)
         self._caja(21.9 + s, 10.8, 22.3 + s, 11.1, 0.04, "#FF9F0A", "#E08A00", "#C77A00", z0=0.5)
@@ -622,14 +701,104 @@ class VistaEnVivo(tk.Canvas):
         puntos = [c for q in ((x, y0, z0), (x, y1, z0), (x, y1, z1), (x, y0, z1)) for c in self.iso(*q)]
         return self.create_polygon(puntos, fill=color, outline="", tags=tags)
 
+    # ----------------------------------------------------------- pantallas
+    # El texto de una pantalla se dibuja primero "de frente" en una imagen plana (Pillow) y luego
+    # se deforma (transformación afín) para que calce exacto en la cara inclinada de la pantalla.
+    # Así nunca se sale del borde y se lee como en un monitor real.
+    def _imagen_en_cara(self, plana, p0, p1, p2):
+        """Deforma 'plana' para que su esquina sup-izq caiga en p0, la sup-der en p1 y la inf-izq en p2."""
+        s = 3                                                       # supermuestreo (bordes suaves)
+        p3 = (p1[0] + p2[0] - p0[0], p1[1] + p2[1] - p0[1])
+        xs, ys = (p0[0], p1[0], p2[0], p3[0]), (p0[1], p1[1], p2[1], p3[1])
+        x_min, y_min = math.floor(min(xs)), math.floor(min(ys))
+        ancho, alto = math.ceil(max(xs)) - x_min, math.ceil(max(ys)) - y_min
+        w, h = plana.size
+        e1 = ((p1[0] - p0[0]) / w, (p1[1] - p0[1]) / w)            # un píxel de la imagen plana, en pantalla
+        e2 = ((p2[0] - p0[0]) / h, (p2[1] - p0[1]) / h)
+        det = e1[0] * e2[1] - e1[1] * e2[0]
+        m = (e2[1] / det, -e2[0] / det, -e1[1] / det, e1[0] / det)  # inversa de [e1 e2]
+        dx, dy = x_min - p0[0], y_min - p0[1]
+        datos = (m[0] / s, m[1] / s, m[0] * dx + m[1] * dy, m[2] / s, m[3] / s, m[2] * dx + m[3] * dy)
+        grande = plana.transform((ancho * s, alto * s), Image.AFFINE, datos, resample=Image.BICUBIC,
+                                 fillcolor=(0, 0, 0, 0))
+        return grande.resize((ancho, alto), Image.LANCZOS), (x_min, y_min)
+
+    def _poner_imagen(self, item, plana, esquinas, tag):
+        imagen, (x, y) = self._imagen_en_cara(plana, *esquinas)
+        foto = ImageTk.PhotoImage(imagen)
+        self._fotos_pantalla[(tag, item)] = foto                    # Tk necesita guardar la referencia
+        if item is None:
+            return self.create_image(x, y, image=foto, anchor="nw", tags=tag)
+        self.itemconfigure(item, image=foto)
+        self.coords(item, x, y)
+        return item
+
+    def _textura_puerta(self, k, pid):
+        """Pantalla sobre la puerta: 'C1' en un recuadro y el número del paciente, grande."""
+        w, h = 380, 100
+        img = Image.new("RGBA", (w, h), "#0D1726")
+        d = ImageDraw.Draw(img)
+        d.rounded_rectangle((10, 14, 120, h - 14), radius=12, fill=C["acento"])
+        d.text((65, h / 2), f"C{k + 1}", font=_fuente_pil(48), fill="white", anchor="mm")
+        d.text((250, h / 2 + 2), "—" if pid is None else f"{pid:02d}", font=_fuente_pil(70),
+               fill=COLOR_TURNO if pid is not None else "#5C6B80", anchor="mm")
+        return img
+
+    def _textura_tv(self, turnos, encendidos):
+        """TV de la sala: cabecera 'TURNOS' y una fila por consultorio (en 2 columnas si son muchos)."""
+        n = len(turnos)
+        w, h = 760, 420
+        img = Image.new("RGBA", (w, h), "#0D1726")
+        d = ImageDraw.Draw(img)
+        cab = 86
+        d.rectangle((0, 0, w, cab), fill=C["acento"])
+        d.text((24, cab / 2), "TURNOS", font=_fuente_pil(50), fill="white", anchor="lm")
+        d.text((w - 24, cab / 2), "Consultorio  ·  Paciente", font=_fuente_pil(26, False), fill="#D6E8FF",
+               anchor="rm")
+        columnas = 1 if n <= 5 else 2
+        filas = math.ceil(n / columnas)
+        alto_fila = (h - cab - 16) / filas
+        ancho_col = (w - 16) / columnas
+        letra = int(min(64, alto_fila * 0.62, ancho_col * 0.12))
+        for k, pid in enumerate(turnos):
+            c, f = divmod(k, filas)
+            x0, y0 = 8 + c * ancho_col, cab + 8 + f * alto_fila
+            caja = (x0 + 6, y0 + 4, x0 + ancho_col - 6, y0 + alto_fila - 4)
+            d.rounded_rectangle(caja, radius=10, fill="#2E7D46" if encendidos[k] else "#16243A")
+            yc = (caja[1] + caja[3]) / 2
+            etiqueta = f"Consultorio {k + 1}" if columnas == 1 else f"C{k + 1}"
+            d.text((caja[0] + 18, yc), etiqueta, font=_fuente_pil(letra, False), fill="#C7D2E0", anchor="lm")
+            d.text((caja[2] - 18, yc), "—" if pid is None else f"{pid:02d}", font=_fuente_pil(int(letra * 1.2)),
+                   fill=COLOR_TURNO if pid is not None else "#5C6B80", anchor="rm")
+        return img
+
+    def _letrero_clinica(self):
+        """Letrero luminoso con el nombre de la clínica en la pared izquierda del hall (x = 0)."""
+        y0, y1, z0, z1 = 2.4, 9.6, 1.6, 2.6
+        self._caja_vector(0.0, y0, 0.07, y1, z1 - z0, "#0A6ED1", "#085BB0", "#0A84FF", z0=z0, tags="letrero")
+        w, h = 1400, 200
+        img = Image.new("RGBA", (w, h), C["acento"])
+        d = ImageDraw.Draw(img)
+        for i in range(h):                                     # degradé suave (acrílico iluminado)
+            d.line((0, i, w, i), fill=(10, 132 - int(i * 0.12), 255 - int(i * 0.15)))
+        d.ellipse((40, 30, 180, 170), fill="white")            # logo: cruz médica
+        d.rectangle((96, 52, 124, 148), fill=C["acento"])
+        d.rectangle((62, 86, 158, 114), fill=C["acento"])
+        d.text((220, 82), "CLÍNICA SALUD INTEGRAL", font=_fuente_pil(92), fill="white", anchor="lm")
+        d.text((224, 156), "S.A.C.  ·  Atención médica integral", font=_fuente_pil(40, False), fill="#D6E8FF",
+               anchor="lm")
+        x = 0.075                                              # vista desde el hall, la izquierda es y mayor
+        esquinas = (self.iso(x, y1 - 0.05, z1 - 0.05), self.iso(x, y0 + 0.05, z1 - 0.05), self.iso(x, y1 - 0.05, z0 + 0.05))
+        self._poner_imagen(None, img, esquinas, "letrero")
+
     def _dibujar_pantallas(self):
         """Pantallas de turnos con el número del paciente que está en cada consultorio.
 
         * Cada consultorio tiene un marco de puerta de altura completa con una pantalla encima.
         * En la sala hay un muro corto con una TV grande que lista todos los consultorios.
-        Son vectores: así se pueden intercalar con las personas (quien está detrás queda tapado).
+        Van en el Canvas (no horneadas) para intercalarlas con las personas: quien está detrás queda tapado.
         """
-        th, n = self.th, len(self.x_consultorio)
+        n = len(self.x_consultorio)
         tope, cara, lado = "#D6CFC4", "#F7F5F1", "#ECE7E0"
         self._oclusores = []                                    # (tag, está_delante(x, y))
         self.turno_puerta = []
@@ -638,11 +807,11 @@ class VistaEnVivo(tk.Canvas):
             for a in (cx - 0.92, cx + 0.8):                     # jambas
                 self._caja_vector(a, 5.48, a + 0.12, 5.7, 2.0, tope, cara, lado, tags=tag)
             self._caja_vector(cx - 0.92, 5.48, cx + 0.92, 5.7, 0.62, tope, cara, lado, z0=2.0, tags=tag)  # dintel
-            self._plano_y(cx - 0.78, cx + 0.78, 5.71, 2.08, 2.54, "#1C2028", tag)
-            self._plano_y(cx - 0.72, cx + 0.72, 5.715, 2.12, 2.5, "#0D1726", tag)
-            sx, sy = self.iso(cx, 5.72, 2.31)
-            self.turno_puerta.append(self.create_text(sx, sy, text=f"C{k + 1} · —", font=_f(th * 0.36, "bold"),
-                                                      fill=COLOR_TURNO, tags=tag))
+            self._plano_y(cx - 0.8, cx + 0.8, 5.71, 2.06, 2.56, "#1C2028", tag)                         # marco
+            y, za, zb = 5.715, 2.53, 2.09
+            esquinas = (self.iso(cx - 0.74, y, za), self.iso(cx + 0.74, y, za), self.iso(cx - 0.74, y, zb))
+            item = self._poner_imagen(None, self._textura_puerta(k, None), esquinas, tag)
+            self.turno_puerta.append((item, esquinas))
             self._oclusores.append((tag, lambda x, y: y > 5.62))
 
         # Muro corto a la izquierda de la sala, con la TV mirando hacia las sillas
@@ -650,72 +819,66 @@ class VistaEnVivo(tk.Canvas):
         y0, y1 = 9.0, 12.6
         self._caja_vector(xw - 0.1, y0, xw + 0.1, y1, 2.7, tope, "#E2DCD3", cara, tags=tag)
         self._caja_vector(xw + 0.1, y0, xw + 0.14, y1, 0.14, "#D2CABD", "#D2CABD", "#DCD4C8", tags=tag)  # zócalo
-        columnas = 1 if n <= 5 else 2
-        filas = math.ceil(n / columnas)
-        cabecera = 0.36
-        alto_fila = min(0.32, 1.6 / filas)
-        z1 = 2.45
-        z0 = z1 - cabecera - filas * alto_fila - 0.14
-        a, b = y0 + 0.35, y1 - 0.35                             # TV (a lo largo de y)
+        a, b, z0, z1 = y0 + 0.3, y1 - 0.3, 0.95, 2.5            # TV (a lo largo de y)
         self._caja_vector(xw + 0.1, a, xw + 0.17, b, z1 - z0, "#2A2F38", "#1C2028", "#15181E", z0=z0, tags=tag)
         xt = xw + 0.175
-        self._plano_x(xt, a + 0.07, b - 0.07, z0 + 0.07, z1 - 0.07, "#0D1726", tag)
-        zc = z1 - 0.07 - cabecera
-        self._plano_x(xt, a + 0.07, b - 0.07, zc, z1 - 0.07, C["acento"], tag)
-        ancho_col = (b - a - 0.14) / columnas
-        letra = min(th * 0.42, alto_fila * th * 1.15 * 0.55)
-        self.turno_sala = []
-        for k in range(n):
-            c, f = divmod(k, filas)
-            ya, yb = a + 0.07 + c * ancho_col, a + 0.07 + (c + 1) * ancho_col
-            arriba = zc - 0.035 - f * alto_fila
-            fondo = self._plano_x(xt + 0.002, ya + 0.04, yb - 0.04, arriba - alto_fila + 0.03, arriba, "#16243A", tag)
-            sx, sy = self.iso(xt, (ya + yb) / 2, arriba - alto_fila / 2)
-            self.create_text(sx - 2, sy, anchor="e", text=f"C{k + 1}",
-                             font=_f(letra, "bold"), fill="#C7D2E0", tags=tag)
-            numero = self.create_text(sx + 5, sy, anchor="w", text="—", font=_f(letra * 1.15, "bold"),
-                                      fill="#5C6B80", tags=tag)
-            self.turno_sala.append((fondo, numero))
-        sx, sy = self.iso(xt, (a + b) / 2, zc + cabecera / 2)
-        self.create_text(sx, sy, text="TURNOS", font=_f(th * 0.34, "bold"), fill="#FFFFFF", tags=tag)
+        # Vista desde la sala, la izquierda de la TV es el lado de y mayor
+        self._esquinas_tv = (self.iso(xt, b - 0.07, z1 - 0.07), self.iso(xt, a + 0.07, z1 - 0.07),
+                             self.iso(xt, b - 0.07, z0 + 0.07))
+        self.turno_sala = self._poner_imagen(None, self._textura_tv([None] * n, [False] * n), self._esquinas_tv, tag)
         self._oclusores.append((tag, lambda x, y: x > xw))
         self._caja_oclusor = {t: self.bbox(t) for t, _ in self._oclusores}
         self._turno_actual = [None] * n
         self._destello = [-10.0] * n
+        self._estado_tv = None
 
     def _actualizar_pantallas(self, en_consultorio):
         """Pone en las pantallas el número de quien está en cada consultorio; parpadea cuando cambia."""
         ahora = time.perf_counter()
-        for k, (fondo, numero) in enumerate(self.turno_sala):
+        for k, (item, esquinas) in enumerate(self.turno_puerta):
             pid = en_consultorio.get(k)
             if pid != self._turno_actual[k]:
                 self._turno_actual[k] = pid
-                texto = "—" if pid is None else f"{pid:02d}"
-                self.itemconfigure(numero, text=texto, fill="#5C6B80" if pid is None else COLOR_TURNO)
-                self.itemconfigure(self.turno_puerta[k], text=f"C{k + 1} · " + ("—" if pid is None else f"{pid:02d}"))
+                self._poner_imagen(item, self._textura_puerta(k, pid), esquinas, f"puerta{k}")
                 if pid is not None:
                     self._destello[k] = ahora
+        encendidos = []
+        for k in range(len(self.turno_puerta)):
             pasado = ahora - self._destello[k]
-            encendido = pasado < 1.6 and int(pasado * 5) % 2 == 0      # parpadea al llamar a un paciente
-            self.itemconfigure(fondo, fill="#2E7D46" if encendido else "#16243A")
+            encendidos.append(pasado < 1.6 and int(pasado * 5) % 2 == 0)   # parpadea al llamar a un paciente
+        estado = (tuple(self._turno_actual), tuple(encendidos))
+        if estado != self._estado_tv:                               # solo se redibuja si algo cambió
+            self._estado_tv = estado
+            self._poner_imagen(self.turno_sala, self._textura_tv(self._turno_actual, encendidos), self._esquinas_tv,
+                               "muro_tv")
 
     def _dibujar_detalles(self):
         """Lo que va encima de la imagen como vectores: textos nítidos, luces que cambian y el personal."""
         p = self.resultado.params
         th = self.th
-        self._texto_mundo(4.0, 0, 2.68, "CLÍNICA SALUD INTEGRAL", th * 0.5, C["acento"])
+        self._fotos_pantalla = {}
+        self._letrero_clinica()
         self._texto_mundo(0, 13.0, 2.65, "ENTRADA", th * 0.48, C["celeste"])
         self.luces_consultorio = []
         self.gesto_medicos, self.gesto_recepcion = [], []
+        ancho = self.ancho_consultorio
+        f = min(1.0, ancho / 4.75)
         for k, cx in enumerate(self.x_consultorio):
+            xi, xd = self.x0 + k * ancho, self.x0 + (k + 1) * ancho
             self.gesto_medicos.append(self._persona_fija(cx, 0.75, "#FFFFFF", PIELES[k % 4], PELOS[(k + 2) % 5],
                                                          sentado=True, bata=True, estilo=k))
             # El escritorio está delante del médico: se vuelve a pintar encima (como vector)
-            media = min(1.15, self.ancho_consultorio * 0.3)
+            media = self.media_escritorio
             self._caja_vector(cx - media, 1.3, cx + media, 2.05, 0.75, "#FAF7F2", "#C49A72", "#AD855F")
             self._caja_vector(cx - 0.32, 1.45, cx + 0.12, 1.6, 0.36, "#3A3F4B", "#2C3039", "#22252C", z0=0.75)
-            self._caja_vector(cx + 0.35, 1.5, cx + 0.75, 1.8, 0.02, "#FFFFFF", "#E5E5EA", "#D8D8DE", z0=0.75)
-            self._texto_mundo(cx, 0, 2.62, f"Consultorio {k + 1}", th * 0.5, C["texto2"])
+            papel = min(0.75, media - 0.08)
+            self._caja_vector(papel - 0.4 + cx, 1.5, papel + cx, 1.8, 0.02, "#FFFFFF", "#E5E5EA", "#D8D8DE", z0=0.75)
+            # ...y el tabique de la derecha va encima del escritorio (la pared está delante de él).
+            self._caja_vector(xd - 0.09, 0, xd + 0.09, 5.6, 2.4, "#D6CFC4", "#E2DCD3", "#ECE7E0")
+            if k + 1 < len(self.x_consultorio):                 # la vitrina del vecino está delante del tabique
+                self._caja_vector(xd + 0.25, 0.05, xd + 0.25 + 0.95 * f, 0.6, 1.75, "#F4F6F8", "#FFFFFF",
+                                  "#DDE3EA")
+            self._texto_mundo(xi + ancho / 2, 0, 2.62, f"Consultorio {k + 1}", th * 0.5, C["texto2"])
             sx, sy = self.iso(cx, 0, 2.22)
             r = max(3, th * 0.18)
             self.luces_consultorio.append(self.create_oval(sx - r, sy - r, sx + r, sy + r, fill=C["verde"], outline=""))
@@ -740,7 +903,7 @@ class VistaEnVivo(tk.Canvas):
             self._caja_vector(x - 0.2, 2.55, x + 0.2, 2.73, 0.35, "#3A3F4B", "#2C3039", "#22252C", z0=1.06)
         for luz in self.luces_ventanilla:
             self.tag_raise(luz)
-        self._texto_mundo((1.5 + fm) / 2, 2.8, 2.7, "ADMISIÓN", th * 0.58, C["acento"])
+        self._texto_mundo((1.5 + fm) / 2, 0, 2.66, "ADMISIÓN", th * 0.58, C["acento"])     # en la pared del fondo
         self._texto_mundo(17.9 + self.s, 15.6, 0.02, "SALA DE ESPERA", th * 0.55, C["naranja"])
         self._texto_mundo(self.W - 1.3, 12.4, 0.05, "SALIDA  →", th * 0.6, C["verde"])
         self._dibujar_pantallas()
@@ -1092,7 +1255,10 @@ class VistaEnVivo(tk.Canvas):
         """Muestra u oculta el panel de vidrio de la izquierda (la escena gana el espacio)."""
         if visible != self.con_panel:
             self.con_panel = visible
-            self._redibujar()
+            self._panel_cambiado_en = time.perf_counter()
+            # Lo normal es que el cambio de tamaño (Configure) llegue antes y redibuje al instante;
+            # esto es solo por si el tamaño no cambiara.
+            self._pedir_redibujo(150)
 
     def _dibujar_leyenda(self):
         """Leyenda de colores en una sola fila, bajo el título (cuando no hay panel izquierdo)."""

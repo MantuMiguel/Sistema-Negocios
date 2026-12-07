@@ -39,6 +39,11 @@ Marca con `[x]` lo que se vaya cerrando.
       personas con ojos y sombreado; el médico escribe y la recepcionista teclea cuando atienden
 - [x] 19i. La clínica crece con los recursos (consultorio ≥ 4,6 y 1,7 de mostrador por ventanilla);
       pantallas: marco de puerta con pantalla en cada consultorio + muro con TV "TURNOS" en la sala
+- [x] 19k. Pantallas con el texto dibujado en la cara inclinada (no se sale del borde); en cada
+      consultorio el escritorio queda a la izquierda, lejos del tabique (ya no atraviesa la pared)
+- [x] 19l. Letrero luminoso "Clínica Salud Integral" en la pared izquierda; "Admisión" en la pared del fondo
+- [x] 19m. Dashboard en vivo responsive: ancho según la ventana, KPIs 2x2, leyendas sobre el gráfico,
+      columnas de la tabla repartidas; cambio entre paneles inmediato (escena en caché, sin saltos)
 - [ ] 19j. (Opcional) Zoom con la rueda del mouse y arrastrar para mover la vista (útil con 6+ médicos)
 
 ## Fase B (continuación) — Dashboard y análisis

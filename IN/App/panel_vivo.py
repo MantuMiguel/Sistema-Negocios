@@ -8,7 +8,6 @@ no se trabe, en cada "tic" se redibuja UN solo gráfico (por turnos) y solo si e
 """
 
 import tkinter as tk
-from tkinter import ttk
 
 import customtkinter as ctk
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
@@ -19,7 +18,8 @@ from estilo import C, fuente, Tarjeta
 from vivo import asignar_servidores
 
 TIC_MS = 250                 # cada cuánto se revisa el minuto de la reproducción
-ANCHO_PANEL = 400
+ANCHO_PANEL = 400            # ancho inicial; luego se ajusta a la ventana (ver ajustar_ancho)
+ANCHO_MIN, ANCHO_MAX = 340, 470
 
 
 class PanelEnVivo(ctk.CTkFrame):
@@ -50,19 +50,23 @@ class PanelEnVivo(ctk.CTkFrame):
         fila_kpi = ctk.CTkFrame(self, fg_color="transparent")
         fila_kpi.grid(row=2, column=0, sticky="ew", padx=12, pady=(0, 8))
         self.kpis = {}
-        for i, (clave, titulo) in enumerate((("sala", "En sala"), ("espera", "Espera prom."),
-                                             ("cola_max", "Cola máx."), ("pendientes", "Pendientes"))):
+        # 2 x 2: con 4 en una fila los títulos no cabían en el ancho del panel
+        for i, (clave, titulo) in enumerate((("sala", "En sala de espera"), ("espera", "Espera promedio"),
+                                             ("cola_max", "Cola máxima"), ("pendientes", "Pendientes al cierre"))):
+            fila, col = divmod(i, 2)
             tarjeta = Tarjeta(fila_kpi, corner_radius=10)
-            tarjeta.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 6, 0))
-            fila_kpi.grid_columnconfigure(i, weight=1, uniform="kpi")
-            ctk.CTkLabel(tarjeta, text=titulo, font=fuente(11), text_color=C["texto2"]).pack(anchor="w", padx=10, pady=(6, 0))
-            valor = ctk.CTkLabel(tarjeta, text="—", font=fuente(18, "bold"), text_color=C["texto"])
-            valor.pack(anchor="w", padx=10, pady=(0, 6))
+            tarjeta.grid(row=fila, column=col, sticky="nsew", padx=(0 if col == 0 else 6, 0), pady=(0 if fila == 0 else 6, 0))
+            fila_kpi.grid_columnconfigure(col, weight=1, uniform="kpi")
+            tarjeta.grid_columnconfigure(0, weight=1)          # título a la izquierda, valor a la derecha
+            ctk.CTkLabel(tarjeta, text=titulo, font=fuente(11), text_color=C["texto2"], anchor="w",
+                         justify="left", wraplength=90).grid(row=0, column=0, sticky="ew", padx=(10, 4), pady=6)
+            valor = ctk.CTkLabel(tarjeta, text="—", font=fuente(16, "bold"), text_color=C["texto"], anchor="e")
+            valor.grid(row=0, column=1, sticky="e", padx=(0, 10), pady=6)
             self.kpis[clave] = valor
 
         self.figuras = {}
         for fila, (clave, titulo, alto, peso) in enumerate((("flujo", "Pacientes: llegaron y atendidos", 140, 3),
-                                                             ("donas", "Ocupación de los médicos", 160, 4),
+                                                             ("donas", "Utilización de los médicos", 160, 4),
                                                              ("colas", "Colas en el tiempo", 120, 3)), start=3):
             tarjeta = Tarjeta(self)
             tarjeta.grid(row=fila, column=0, sticky="nsew", padx=12, pady=(0, 8))
@@ -77,20 +81,56 @@ class PanelEnVivo(ctk.CTkFrame):
 
         tarjeta = Tarjeta(self)
         tarjeta.grid(row=6, column=0, sticky="nsew", padx=12, pady=(0, 14))
-        self.grid_rowconfigure(6, weight=2)
+        self.grid_rowconfigure(6, weight=0)        # la tabla toma su alto natural (no se recorta)
         ctk.CTkLabel(tarjeta, text="Rendimiento por médico", font=fuente(12, "bold"),
                      text_color=C["texto"]).pack(anchor="w", padx=12, pady=(8, 2))
-        columnas = (("medico", "Médico", 90), ("estado", "Estado", 100), ("atendidos", "Atendidos", 80),
-                    ("ocupacion", "Ocupación", 80))
-        self.tabla = ttk.Treeview(tarjeta, columns=[c[0] for c in columnas], show="headings", style=estilo_tabla,
-                                  height=3)
-        for clave, titulo, ancho in columnas:
-            self.tabla.heading(clave, text=titulo, anchor="w" if clave in ("medico", "estado") else "e")
-            self.tabla.column(clave, width=ancho, minwidth=50, anchor="w" if clave in ("medico", "estado") else "e")
-        self.tabla.tag_configure("ocupado", foreground="#248A3D")
-        self.tabla.pack(fill="both", expand=True, padx=8, pady=(0, 10))
+        # Tabla hecha con etiquetas (no Treeview): cada fila tiene el estado como "pastilla" de color y la
+        # utilización como barrita. Las columnas se reparten con grid (weight), así nada se corta.
+        self.tabla = ctk.CTkFrame(tarjeta, fg_color="transparent")
+        self.tabla.pack(fill="both", expand=True, padx=12, pady=(2, 10))
+        for col, peso in enumerate((3, 3, 2, 4)):
+            self.tabla.grid_columnconfigure(col, weight=peso, uniform="tabla")
+        for col, titulo in enumerate(("Médico", "Estado", "Atendidos", "Utilización")):
+            ctk.CTkLabel(self.tabla, text=titulo, font=fuente(11, "bold"), text_color=C["texto3"], height=18,
+                         anchor="e" if col == 2 else "w").grid(row=0, column=col, sticky="ew", pady=(0, 2))
+        self._filas = []
+        self._estado_filas = None
 
         self.after(TIC_MS, self._tic)
+
+    def _armar_filas(self, n):
+        for widgets in self._filas:
+            for w in widgets:
+                w.destroy()
+        self._filas = []
+        for k in range(n):
+            fila = k + 1
+            nombre = ctk.CTkLabel(self.tabla, text=f"Médico {k + 1}", font=fuente(12), text_color=C["texto"],
+                                  anchor="w", height=24)
+            estado = ctk.CTkLabel(self.tabla, text="", font=fuente(11, "bold"), height=20, corner_radius=10,
+                                  width=70)
+            atendidos = ctk.CTkLabel(self.tabla, text="0", font=fuente(12), text_color=C["texto"], anchor="e",
+                                     height=24)
+            celda = ctk.CTkFrame(self.tabla, fg_color="transparent")
+            celda.grid_columnconfigure(0, weight=1)
+            barra = ctk.CTkProgressBar(celda, height=6, corner_radius=3, fg_color=C["control"],
+                                       progress_color=C["acento"])
+            barra.set(0)
+            barra.grid(row=0, column=0, sticky="ew", padx=(12, 6))
+            porcentaje = ctk.CTkLabel(celda, text="0%", font=fuente(11), text_color=C["texto2"], width=32,
+                                      anchor="e", height=24)
+            porcentaje.grid(row=0, column=1)
+            nombre.grid(row=fila, column=0, sticky="ew")
+            estado.grid(row=fila, column=1, sticky="w")
+            atendidos.grid(row=fila, column=2, sticky="ew")
+            celda.grid(row=fila, column=3, sticky="ew")
+            self._filas.append((nombre, estado, atendidos, celda, barra, porcentaje))
+
+    def ajustar_ancho(self, ancho_ventana):
+        """El panel ocupa ~28 % de la ventana, entre ANCHO_MIN y ANCHO_MAX."""
+        ancho = int(max(ANCHO_MIN, min(ANCHO_MAX, ancho_ventana * 0.28)))
+        if int(self.cget("width")) != ancho:
+            self.configure(width=ancho)
 
     # ------------------------------------------------------------------ datos
     def cargar(self, resultado):
@@ -98,6 +138,8 @@ class PanelEnVivo(ctk.CTkFrame):
         self.resultado = resultado
         p = resultado.params
         self.medico_de = asignar_servidores(resultado.pacientes, "inicio_consulta", "fin_consulta", p.n_medicos)
+        self._armar_filas(p.n_medicos)
+        self._estado_filas = None
         self._minuto_dibujado.clear()
         t = self.obtener_minuto()
         for clave in self.figuras:
@@ -139,14 +181,17 @@ class PanelEnVivo(ctk.CTkFrame):
                                             f"minuto {t:.0f}  ·  {estado}")
         self._actualizar_kpis(t)
         filas = graficos.estado_medicos(res, t, self.medico_de)
-        hijos = self.tabla.get_children()
-        if len(hijos) != len(filas):
-            self.tabla.delete(*hijos)
-            hijos = [self.tabla.insert("", "end", values=("", "", "", "")) for _ in filas]
-        for k, (iid, (ocupado, atendidos, fraccion)) in enumerate(zip(hijos, filas)):
-            self.tabla.item(iid, values=(f"Médico {k + 1}", "● Atendiendo" if ocupado else "○ Libre",
-                                         atendidos, f"{fraccion:.0%}"),
-                            tags=("ocupado",) if ocupado else ())
+        resumen = [(o, a, round(f, 2)) for o, a, f in filas]
+        if resumen == self._estado_filas:                       # sin cambios: no se toca la interfaz
+            return
+        self._estado_filas = resumen
+        for (ocupado, atendidos, fraccion), (_, estado, lab_atendidos, _, barra, porcentaje) in zip(filas, self._filas):
+            estado.configure(text="Atiende" if ocupado else "Libre",
+                             fg_color=C["verde_suave"] if ocupado else C["control"],
+                             text_color="#248A3D" if ocupado else C["texto2"])
+            lab_atendidos.configure(text=str(atendidos))
+            barra.set(min(1.0, fraccion))
+            porcentaje.configure(text=f"{fraccion:.0%}")
 
     def _actualizar_kpis(self, t):
         res, p = self.resultado, self.resultado.params

@@ -497,6 +497,7 @@ class AppClinica:
                                               command=lambda: self._mostrar_panel_vivo(True))
 
         self.vista_vivo.con_panel = False      # el dashboard en vivo ya muestra reloj y datos
+        pagina.bind("<Configure>", lambda e: self.panel_vivo.ajustar_ancho(e.width), add="+")
 
     def _mostrar_panel_vivo(self, visible):
         """Dashboard en vivo a la derecha  <->  panel de vidrio a la izquierda (no los dos a la vez)."""
@@ -507,6 +508,17 @@ class AppClinica:
             self.panel_vivo.grid_remove()
             self.boton_panel_vivo.place(relx=1.0, rely=0.5, x=-14, anchor="e")
         self.vista_vivo.mostrar_panel(not visible)
+        self.root.after(800, self._precalentar_vivo)            # y deja lista la vuelta
+
+    def _precalentar_vivo(self):
+        """Deja pintada la clínica para el otro caso (dashboard visible u oculto): el cambio es inmediato."""
+        vista = self.vista_vivo
+        ancho, alto = vista.winfo_width(), vista.winfo_height()
+        panel = int(self.panel_vivo.cget("width"))
+        if self.panel_vivo.winfo_ismapped():
+            vista.precalentar(ancho + panel, alto, con_panel=True)
+        else:
+            vista.precalentar(ancho - panel, alto, con_panel=False)
 
     def _cambiar_recurso(self, clave, delta):
         """Botones − / + de la simulación en vivo (médicos o ventanillas)."""
@@ -545,6 +557,7 @@ class AppClinica:
         resultado = ejecutar_simulacion(params, config.semilla_base)
         indicadores = calcular_indicadores(resultado)
         self.vista_vivo.cargar(resultado)
+        self.root.after(1500, self._precalentar_vivo)
         self.panel_vivo.cargar(resultado)
         self._mostrar_jornada(resultado, indicadores, time.time() - inicio)
 

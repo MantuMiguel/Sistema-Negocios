@@ -36,7 +36,22 @@ def preparar_estilo():
         "ytick.major.size": 0,
         "legend.frameon": False,
         "legend.fontsize": FUENTE - 1,
+        # misma familia que la app si existe (si no, matplotlib usa la siguiente de la lista)
+        "font.family": "sans-serif",
+        "font.sans-serif": ["Helvetica Neue", "Helvetica", "Segoe UI", "Arial", "DejaVu Sans"],
     })
+
+
+def _ejes_vivo(fig):
+    """Ejes compactos para el panel angosto: letra chica y leyenda ARRIBA, fuera del gráfico."""
+    ax = _ejes(fig)
+    ax.tick_params(labelsize=FUENTE - 1.5)
+    return ax
+
+
+def _leyenda_arriba(ax):
+    ax.legend(loc="lower left", bbox_to_anchor=(0, 1.0), ncols=2, borderaxespad=0.1, handlelength=1.4,
+              columnspacing=1.2, fontsize=FUENTE - 1)
 
 
 def nueva_figura():
@@ -164,7 +179,11 @@ def dibujar_utilizacion(fig, resultado, ind):
 #  Dashboard EN VIVO: los mismos datos, pero solo hasta el minuto t de la reproducción
 # --------------------------------------------------------------------------- #
 def estado_medicos(resultado, t, medico_de=None):
-    """Por cada médico: (ocupado_ahora, pacientes_terminados, fracción del tiempo ocupado hasta t)."""
+    """Por cada médico: (ocupado_ahora, pacientes_terminados, utilización hasta t).
+
+    La utilización se mide igual que en modelo.calcular_indicadores: tiempo atendiendo dentro de la
+    jornada / tiempo transcurrido de la jornada. Así, al cierre coincide con el indicador oficial.
+    """
     p = resultado.params
     if medico_de is None:
         medico_de = asignar_servidores(resultado.pacientes, "inicio_consulta", "fin_consulta", p.n_medicos)
@@ -175,15 +194,16 @@ def estado_medicos(resultado, t, medico_de=None):
             datos[k][0] = True
         if x.fin_consulta <= t:
             datos[k][1] += 1
-        datos[k][2] += max(0.0, min(x.fin_consulta, t) - min(x.inicio_consulta, t))
+        dentro = min(t, p.duracion)
+        datos[k][2] += max(0.0, min(x.fin_consulta, dentro) - min(x.inicio_consulta, dentro))
     for d in datos:
-        d[2] = d[2] / t if t > 0 else 0.0
+        d[2] = d[2] / min(t, p.duracion) if t > 0 else 0.0
     return datos
 
 
 def dibujar_flujo_vivo(fig, resultado, t):
     """Pacientes que llegaron vs. atendidos (acumulado) hasta el minuto t."""
-    ax = _ejes(fig)
+    ax = _ejes_vivo(fig)
     fin = resultado.fin_simulacion
     llegadas = sorted(x.llegada for x in resultado.pacientes if x.llegada <= t)
     salidas = sorted(x.fin_consulta for x in resultado.pacientes if x.fin_consulta <= t)
@@ -194,34 +214,40 @@ def dibujar_flujo_vivo(fig, resultado, t):
     ax.axvline(resultado.params.duracion, color=C["texto3"], linestyle="--", linewidth=1)
     ax.set_xlim(0, fin + 5)
     ax.set_ylim(0, len(resultado.pacientes) + 2)
-    ax.yaxis.set_major_locator(MaxNLocator(integer=True, nbins=5))
-    ax.set_xlabel("Minuto")
-    ax.legend(loc="upper left")
+    ax.yaxis.set_major_locator(MaxNLocator(integer=True, nbins=4))
+    ax.xaxis.set_major_locator(MaxNLocator(nbins=5))
+    _leyenda_arriba(ax)
 
 
 def dibujar_donas_vivo(fig, resultado, t, estados):
     """Una dona por médico (ocupado vs libre hasta t) y otra para admisión, como en FlexSim."""
     fig.clear()
     n = len(estados)
-    columnas = min(3, n)
+    columnas = min(5, n) if n > 4 else n
     filas = math.ceil(n / columnas)
+    escala = 1.0 if columnas <= 3 else 0.8
     for k, (ocupado_ahora, atendidos, fraccion) in enumerate(estados):
         ax = fig.add_subplot(filas, columnas, k + 1)
         ax.set_facecolor(C["tarjeta"])
         color = C["verde"] if ocupado_ahora else C["acento"]
         ax.pie([fraccion, max(0.0, 1 - fraccion)] if t > 0 else [0, 1], colors=[color, C["control"]],
                startangle=90, counterclock=False, wedgeprops={"width": 0.28, "linewidth": 0})
-        ax.text(0, 0.08, f"{fraccion:.0%}", ha="center", va="center", fontsize=FUENTE + 3,
+        ax.text(0, 0.08, f"{fraccion:.0%}", ha="center", va="center", fontsize=(FUENTE + 3) * escala,
                 fontweight="bold", color=C["texto"])
-        ax.text(0, -0.28, "atendiendo" if ocupado_ahora else "libre", ha="center", va="center",
-                fontsize=FUENTE - 1, color=color)
-        ax.set_title(f"Médico {k + 1}", fontsize=FUENTE, color=C["texto2"], pad=2)
+        ax.text(0, -0.28, "utilización", ha="center", va="center", fontsize=(FUENTE - 2) * escala,
+                color=C["texto2"])
+        # Debajo, el estado EN ESTE MOMENTO (no confundir con la utilización acumulada)
+        ax.text(0, -1.32, "● atendiendo" if ocupado_ahora else "● libre", ha="center", va="center",
+                fontsize=(FUENTE - 1.5) * escala, color=C["verde"] if ocupado_ahora else C["texto3"])
+        ax.set_title(f"Médico {k + 1}" if columnas <= 3 else f"M{k + 1}", fontsize=(FUENTE - 0.5) * escala,
+                     color=C["texto2"], pad=2)
         ax.set_aspect("equal")
+        ax.set_ylim(-1.5, 1.1)
 
 
 def dibujar_colas_vivo(fig, resultado, t):
     """Colas de admisión y consulta hasta el minuto t (eje fijo para que no salte)."""
-    ax = _ejes(fig)
+    ax = _ejes_vivo(fig)
     ultimo = {}
     for fila in resultado.serie_colas:
         if fila[0] > t:
@@ -239,9 +265,9 @@ def dibujar_colas_vivo(fig, resultado, t):
     maximo = max(maximo, max((fila[4] for fila in resultado.serie_colas), default=0), 1)
     ax.set_xlim(0, resultado.fin_simulacion + 5)
     ax.set_ylim(0, maximo + 0.5)
-    ax.yaxis.set_major_locator(MaxNLocator(integer=True, nbins=4))
-    ax.set_xlabel("Minuto")
-    ax.legend(loc="upper left", ncols=2)
+    ax.yaxis.set_major_locator(MaxNLocator(integer=True, nbins=3))
+    ax.xaxis.set_major_locator(MaxNLocator(nbins=5))
+    _leyenda_arriba(ax)
 
 
 if __name__ == "__main__":
